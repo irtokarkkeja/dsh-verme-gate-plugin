@@ -5148,6 +5148,18 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
       await applyActiveToken('manual-refresh')
       json(res, 200, Object.assign({ ok: true }, await describeState()))
     })
+    // «Обновить состояние» человека: сверка состава серверов со шлюзом, без полного прохода.
+    // Отдельный маршрут, чтобы кнопка «обновить» не поднимала барьер и не мигала тулзами у агентов.
+    register(pagePath + '/api/reconcile', 'POST', async (req, res) => {
+      if (await readJsonBody(req, res) === null) return
+      let changed = []
+      try {
+        changed = await reconcileServers('manual-reconcile')
+      } catch (error) {
+        journal('ERROR reconcile: ' + messageOf(error))
+      }
+      json(res, 200, Object.assign({ ok: true, changed }, await describeState()))
+    })
     register(pagePath + '/api/secret', 'POST', handleSecret)
     register(pagePath + '/api/server-header', 'POST', handleServerHeader)
     register(pagePath + '/api/env-var', 'POST', handleEnvVar)
@@ -5397,33 +5409,44 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
   }
 
   /**
-   * Авто-проверка состава MCP-серверов: спрашивает реестр ключом активного токена и монтирует
-   * только те серверы, которые шлюз разрешил, а у нас их нет.
-   * Отзыв прав намеренно НЕ применяется: снятие требует полного прохода (барьер, окно без тулзов),
-   * а цена ошибки при транзиентном ответе реестра — отобранные тулзы у всех агентов. Отзыв
-   * приходит со сменой токена, «Обновить» или рестартом.
+   * Сверка состава MCP-серверов со шлюзом: спрашивает реестр ключом активного токена и приводит
+   * монтирования в соответствие — добавляет выданные серверы и снимает отозванные.
+   * Обе стороны идут точечным проходом: не поднимают барьер и не трогают остальные монтирования,
+   * поэтому тулзы работающих серверов не мигают.
+   * Снятие осторожное: только для серверов, пришедших из реестра (state.lastServerNames), и только
+   * когда реестр вернул непустой список. Пустой ответ — это либо отзыв ВСЕХ прав, либо сбойный
+   * ответ; во втором случае полное снятие стоило бы человеку всех инструментов, поэтому пустой
+   * реестр снимает только через полный проход (смена токена, «Подключить заново», рестарт).
    * @param {string} reason - метка для журнала.
-   * @returns {Promise<void>} завершение проверки.
+   * @returns {Promise<string[]>} имена серверов, которые были добавлены или сняты.
    */
   const reconcileServers = (reason) => serialise(async () => {
-    if (state.activeToken === '' || state.barrier) return
+    if (state.activeToken === '' || state.barrier) return []
     const token = activeGrant()
-    if (token === undefined || token.keyRef === '') return
-    if (state.grants.size === 0 && state.mounts.size === 0) return
+    if (token === undefined || token.keyRef === '') return []
+    if (state.grants.size === 0 && state.mounts.size === 0) return []
     const key = await readSecret(token.keyRef)
-    if (key === '') return
+    if (key === '') return []
     const registry = await discoverRegistry(key)
     if (registry.error !== undefined) {
       journal('servers refresh (' + reason + '): реестр недоступен: ' + registry.error)
-      return
+      return []
     }
     const granted = token.servers.size > 0
       ? [...token.servers.keys()]
       : registry.servers.map((server) => server.name)
     const missing = granted.filter((name) => !state.mounts.has(name))
-    if (missing.length === 0) return
-    journal('servers refresh (' + reason + '): новые серверы ' + missing.join(',') + ' — монтирую')
-    await applyNow(reason, undefined, new Set(missing))
+    const allowed = new Set(granted)
+    const fromRegistry = new Set(state.lastServerNames)
+    const revoked = registry.servers.length > 0
+      ? [...state.mounts.keys()].filter((name) => !allowed.has(name) && fromRegistry.has(name))
+      : []
+    if (missing.length === 0 && revoked.length === 0) return []
+    const changed = [...missing, ...revoked]
+    journal('servers refresh (' + reason + '): добавлено [' + missing.join(',') + ']'
+      + ' снято [' + revoked.join(',') + '] — применяю')
+    await applyNow(reason, undefined, new Set(changed))
+    return changed
   })
 
   /**

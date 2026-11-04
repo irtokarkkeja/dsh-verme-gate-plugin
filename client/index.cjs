@@ -693,6 +693,25 @@ function useMcpState() {
     }).finally(() => { if (mounted.current) setBusy('') })
   }, [apply])
 
+  /**
+   * «Обновить» человека: перечитать состояние И сверить состав серверов со шлюзом.
+   * Раньше кнопка только перечитывала статусы, поэтому выданный на шлюзе сервер не появлялся:
+   * человек жал «обновить», видел прежний список и делал вывод, что доступ не выдали. Сверка идёт
+   * отдельным маршрутом (/reconcile): без барьера и без перемонтирования живых серверов.
+   * @returns {Promise<void>} завершение сверки.
+   */
+  const reconcile = useCallback(() => {
+    setBusy('refresh')
+    return callApi('POST', '/reconcile', {}).then((payload) => {
+      const changed = payload !== null && Array.isArray(payload.changed) ? payload.changed : []
+      apply(payload, changed.length === 0
+        ? 'Состав серверов сверен со шлюзом: изменений нет.'
+        : 'Состав серверов обновлён: ' + changed.join(', ') + '.')
+    }).catch((error) => {
+      if (mounted.current) setState({ status: 'error', data: null, error: String(error.message || error) })
+    }).finally(() => { if (mounted.current) setBusy('') })
+  }, [apply])
+
   useEffect(() => { reload() }, [reload])
 
   // Пока идёт монтирование серверов, экран сам подтягивает состояние: иначе после подключения
@@ -757,7 +776,7 @@ function useMcpState() {
     }).finally(() => { if (mounted.current) setBusy('') })
   }, [apply])
 
-  return { state, notice, busy, reload, run, reloadSilent }
+  return { state, notice, busy, reload, reconcile, run, reloadSilent }
 }
 
 
@@ -2293,7 +2312,7 @@ function MCPAccessPanel() {
         : h(ExtraTab, {
         data: data,
         busy: store.busy,
-        onRefresh: store.reload,
+        onRefresh: store.reconcile,
         onRetry: () => store.run('retry', '/refresh', {}, 'Повторное подключение выполнено.'),
         onSetActive: (tokenId) => store.run('token-active', '/active', { tokenId: tokenId }, 'Токен применён.'),
         onRemoveToken: (tokenId) => store.run('token-remove', '/token-remove', { token: tokenId }, 'Токен и его ключ удалены.'),
@@ -2304,7 +2323,7 @@ function MCPAccessPanel() {
         h('h2', { className: 'dshMcpTitle' }, 'verme-gate'),
         h('p', { className: 'dshMcpHint' }, 'Ключ решает, что видит этот DSH.')),
       h('div', { className: 'dshMcpActions' },
-        h(Button, { variant: 'outline', onClick: store.reload, disabled: store.busy !== '' }, store.busy === 'refresh' ? 'Обновляем…' : 'Обновить'))),
+        h(Button, { variant: 'outline', onClick: store.reconcile, disabled: store.busy !== '' }, store.busy === 'refresh' ? 'Обновляем…' : 'Обновить'))),
     store.notice !== null ? h(Notice, { text: store.notice.text, tone: store.notice.tone }) : null,
     h('div', { className: 'dshMcpTabs', role: 'tablist', 'aria-label': 'Разделы verme-gate' },
       tabs.map((item) => h('button', {
