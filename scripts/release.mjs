@@ -16,7 +16,7 @@ import { execFileSync } from 'node:child_process'
 import { readFile, writeFile } from 'node:fs/promises'
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
 const PLUGIN_DIR = fileURLToPath(new URL('..', import.meta.url)).replace(/[\\/]$/, '')
@@ -27,7 +27,13 @@ const MIRROR_DIR = process.env.VERME_GATE_MIRROR_DIR || join(tmpdir(), 'dsh-verm
 const GITLAB_REMOTE = process.env.VERME_GATE_GITLAB_REMOTE || 'gitlab'
 const GITLAB_BRANCH = process.env.VERME_GATE_GITLAB_BRANCH || 'feat/dsh-verme-gate'
 const MIRROR_REMOTE = process.env.VERME_GATE_MIRROR_REMOTE || 'origin'
-const MIRROR_CLONE_URL = process.env.VERME_GATE_MIRROR_URL || 'git@github.com:irtokarkkeja/dsh-verme-gate-plugin.git'
+// Пуш в зеркало — по https с personal access token владельца репозитория. SSH-ключ по умолчанию
+// (id_ed25519_foxyline_mock, аккаунт FoxyLine) писать в этот репозиторий не может: GitHub отвечает
+// «Permission to irtokarkkeja/dsh-verme-gate-plugin.git denied to FoxyLine» — на этом выпуск 0.3.41
+// и застрял. Токен лежит в файле 600 (см. MIRROR_CREDENTIALS), в репозиторий и в чат не попадает.
+const MIRROR_CLONE_URL = process.env.VERME_GATE_MIRROR_URL || 'https://github.com/irtokarkkeja/dsh-verme-gate-plugin.git'
+/** Файл git-credential store с токеном владельца зеркала (https, права 600). */
+const MIRROR_CREDENTIALS = process.env.VERME_GATE_MIRROR_CREDENTIALS || join(homedir(), '.config', 'verme-gate', 'git-credentials')
 /** Автор коммита в клоне публикации: свежий клон не наследует identity монорепо. */
 const MIRROR_IDENTITY = ['-c', 'user.name=' + (process.env.VERME_GATE_MIRROR_NAME || 'seva'),
   '-c', 'user.email=' + (process.env.VERME_GATE_MIRROR_EMAIL || 'sad@nesss.ru')]
@@ -118,6 +124,13 @@ if (options.mirror) {
     // Клон живёт в /tmp и переживает не всё: без него публикация падала с просьбой склонировать руками.
     process.stdout.write('клона публикации нет — клонирую ' + MIRROR_CLONE_URL + '\n')
     run('git', ['clone', MIRROR_CLONE_URL, MIRROR_DIR], REPO_DIR)
+  }
+  // Токен владельца живёт в файле вне репозитория; helper ставим локально в клон, чтобы не менять
+  // глобальный gitconfig человека и не ломать его другие репозитории.
+  if (existsSync(MIRROR_CREDENTIALS)) {
+    run('git', ['config', 'credential.helper', 'store --file=' + MIRROR_CREDENTIALS], MIRROR_DIR)
+  } else {
+    process.stdout.write('нет файла с токеном: ' + MIRROR_CREDENTIALS + ' — пуш в зеркало может упасть\n')
   }
   const files = ['index.js', 'cordis.patch.yml', 'package.json', 'README.md', 'page.html', 'selftest.mjs', 'lib', 'client', 'prompts', 'scripts', 'test']
   const dirs = ['lib', 'client', 'prompts', 'scripts', 'test']

@@ -5424,7 +5424,10 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
     if (state.activeToken === '' || state.barrier) return []
     const token = activeGrant()
     if (token === undefined || token.keyRef === '') return []
-    if (state.grants.size === 0 && state.mounts.size === 0) return []
+    // Раньше здесь был ранний выход «нет грантов и нет монтирований — делать нечего». Он давал
+    // мёртвый старт: если человек запустил DSH без единого выданного сервера, а потом права дали,
+    // таймер молчал навсегда и сервер не появлялся. Пустой набор — это как раз то состояние,
+    // из которого сверка должна вывести, поэтому реестр спрашиваем всегда при живом ключе.
     const key = await readSecret(token.keyRef)
     if (key === '') return []
     const registry = await discoverRegistry(key)
