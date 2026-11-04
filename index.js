@@ -5438,9 +5438,14 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
     const missing = granted.filter((name) => !state.mounts.has(name))
     const allowed = new Set(granted)
     const fromRegistry = new Set(state.lastServerNames)
-    const revoked = registry.servers.length > 0
-      ? [...state.mounts.keys()].filter((name) => !allowed.has(name) && fromRegistry.has(name))
-      : []
+    const candidates = [...state.mounts.keys()].filter((name) => !allowed.has(name) && fromRegistry.has(name))
+    const revoked = registry.servers.length > 0 ? candidates : []
+    // Пустой реестр одинаково похож на «отозвали все права» и на сбойный ответ, поэтому снятие
+    // не применяем — но и молчать нельзя: иначе по журналу не отличить защиту от зависшего таймера.
+    if (revoked.length === 0 && candidates.length > 0) {
+      journal('servers refresh (' + reason + '): реестр вернул пустой список — снятие ['
+        + candidates.join(',') + '] не применяю (снимет полный проход)')
+    }
     if (missing.length === 0 && revoked.length === 0) return []
     const changed = [...missing, ...revoked]
     journal('servers refresh (' + reason + '): добавлено [' + missing.join(',') + ']'
@@ -5482,7 +5487,7 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
       stopped = true
       if (timer !== null) clearTimeout(timer)
     }, 'verme-gate.serverRefresh')
-    journal('servers: auto-refresh every ' + Math.round(period / 1000) + 's (только добавление недостающих монтирований)')
+    journal('servers: auto-refresh every ' + Math.round(period / 1000) + 's (сверка состава: выданные добавляю, отозванные снимаю)')
   }
 
   /** Выгрузка плагина (HMR/удаление/остановка процесса): снять гейты, монтирования и вернуть ref'ы. */
