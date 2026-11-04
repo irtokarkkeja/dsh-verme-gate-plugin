@@ -394,6 +394,14 @@ export const Config = z.object({
    */
   modelRefreshMs: z.number().step(1).default(300000),
   /**
+   * Как часто проверять состав MCP-серверов у шлюза, мс (0 — не проверять).
+   * Гранты на шлюзе меняются без нашего участия (админ выдал сервер команде), а реестр плагин
+   * читает только на событиях — старт, «Обновить», смена/запись токена. Без таймера новый сервер
+   * не появлялся в открытой сессии до перезапуска DSH. Таймер ТОЛЬКО добавляет недостающие
+   * серверы: полный проход снимает все монтирования (барьер) и на время отбирает тулзы у агентов.
+   */
+  serverRefreshMs: z.number().min(0).step(1).default(300000),
+  /**
    * Ручные ёмкости моделей поверх ответа шлюза: id → {contextWindow?, maxTokens?}.
    * Шлюз отдаёт max_input_tokens/max_output_tokens не для всех моделей; без этой карты остальным
    * достаётся запасное окно 327680; точные значения можно переопределить этой картой.
@@ -5313,6 +5321,7 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
     }
     await applyActiveToken('startup')
     startModelRefresh()
+    startServerRefresh()
     journal('ready token=' + state.activeToken + ' phase=' + state.phase)
     log('info', 'ready: token=' + state.activeToken
       + ' phase=' + state.phase
@@ -5385,6 +5394,72 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
       if (timer !== null) clearTimeout(timer)
     }, 'verme-gate.modelRefresh')
     journal('models: auto-refresh every ' + Math.round(period / 1000) + 's (light path: каталог без MCP-применения)')
+  }
+
+  /**
+   * Авто-проверка состава MCP-серверов: спрашивает реестр ключом активного токена и монтирует
+   * только те серверы, которые шлюз разрешил, а у нас их нет.
+   * Отзыв прав намеренно НЕ применяется: снятие требует полного прохода (барьер, окно без тулзов),
+   * а цена ошибки при транзиентном ответе реестра — отобранные тулзы у всех агентов. Отзыв
+   * приходит со сменой токена, «Обновить» или рестартом.
+   * @param {string} reason - метка для журнала.
+   * @returns {Promise<void>} завершение проверки.
+   */
+  const reconcileServers = (reason) => serialise(async () => {
+    if (state.activeToken === '' || state.barrier) return
+    const token = activeGrant()
+    if (token === undefined || token.keyRef === '') return
+    if (state.grants.size === 0 && state.mounts.size === 0) return
+    const key = await readSecret(token.keyRef)
+    if (key === '') return
+    const registry = await discoverRegistry(key)
+    if (registry.error !== undefined) {
+      journal('servers refresh (' + reason + '): реестр недоступен: ' + registry.error)
+      return
+    }
+    const granted = token.servers.size > 0
+      ? [...token.servers.keys()]
+      : registry.servers.map((server) => server.name)
+    const missing = granted.filter((name) => !state.mounts.has(name))
+    if (missing.length === 0) return
+    journal('servers refresh (' + reason + '): новые серверы ' + missing.join(',') + ' — монтирую')
+    await applyNow(reason, undefined, new Set(missing))
+  })
+
+  /**
+   * Периодическая авто-проверка состава серверов (cfg.serverRefreshMs, 0 выключает).
+   * Тик планируется ПОСЛЕ завершения предыдущего: медленный реестр иначе копил бы очередь.
+   */
+  const startServerRefresh = () => {
+    const every = Number(cfg.serverRefreshMs) || 0
+    if (every <= 0) {
+      journal('servers: auto-refresh disabled (serverRefreshMs=' + String(cfg.serverRefreshMs) + ')')
+      return
+    }
+    const period = Math.max(30000, every)
+    let timer = null
+    let stopped = false
+    const schedule = () => {
+      if (stopped) return
+      timer = setTimeout(async () => {
+        if (state.applyPending > 0) {
+          schedule()
+          return
+        }
+        try {
+          await reconcileServers('auto-refresh')
+        } catch (error) {
+          journal('ERROR servers: auto-refresh: ' + messageOf(error))
+        }
+        schedule()
+      }, period)
+    }
+    schedule()
+    ctx.effect(() => () => {
+      stopped = true
+      if (timer !== null) clearTimeout(timer)
+    }, 'verme-gate.serverRefresh')
+    journal('servers: auto-refresh every ' + Math.round(period / 1000) + 's (только добавление недостающих монтирований)')
   }
 
   /** Выгрузка плагина (HMR/удаление/остановка процесса): снять гейты, монтирования и вернуть ref'ы. */
