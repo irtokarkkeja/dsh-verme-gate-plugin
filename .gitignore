@@ -1,2 +1,7 @@
 node_modules/
 *.log
+dist/
+scripts/lab/
+portable/*.out
+.env
+.env.*

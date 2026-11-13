@@ -1,0 +1,102 @@
+{
+ "coderead": [
+  "ep_verme_docs_list_client_extension_points",
+  "ep_verme_docs_list_clients",
+  "ep_verme_docs_list_shared_extension_points",
+  "ep_wfmportal_custom_code_lookup",
+  "repo_find_branches",
+  "repo_read"
+ ],
+ "coderunner": [
+  "coderunner_find",
+  "coderunner_get"
+ ],
+ "codesearch": [
+  "api",
+  "call_tree",
+  "callers",
+  "changed",
+  "class",
+  "dependents",
+  "deps",
+  "find_file",
+  "hierarchy",
+  "implementations",
+  "imports",
+  "module",
+  "outline",
+  "refs",
+  "search",
+  "stats",
+  "symbol",
+  "usages"
+ ],
+ "evateam": [
+  "evateam_browse_documents",
+  "evateam_check_document",
+  "evateam_count",
+  "evateam_describe_model",
+  "evateam_find_person",
+  "evateam_get_attachments",
+  "evateam_get_comments",
+  "evateam_get_document",
+  "evateam_get_path",
+  "evateam_list_projects",
+  "evateam_list_tags",
+  "evateam_rpc",
+  "evateam_semantic_search"
+ ],
+ "evateamwrite": [
+  "evateam_create_document",
+  "evateam_patch_document",
+  "evateam_publish_document",
+  "evateam_update_document"
+ ],
+ "github": [
+  "get_commit",
+  "get_label",
+  "get_latest_release",
+  "get_me",
+  "get_release_by_tag",
+  "get_tag",
+  "issue_read",
+  "list_branches",
+  "list_commits",
+  "list_issues",
+  "list_pull_requests",
+  "list_releases",
+  "list_repository_collaborators",
+  "list_tags",
+  "pull_request_read",
+  "search_commits",
+  "search_issues",
+  "search_pull_requests",
+  "search_repositories",
+  "search_users"
+ ],
+ "redmine": [
+  "ep_redmine_extension_settings",
+  "redmine_download",
+  "redmine_issue_github_urls",
+  "redmine_paths_info",
+  "redmine_paths_list",
+  "redmine_request",
+  "redmine_search",
+  "redmine_update_issue",
+  "redmine_whoami"
+ ],
+ "sql": [
+  "execute_select",
+  "get_table_schema",
+  "list_databases",
+  "list_tables",
+  "search_objects"
+ ],
+ "wfm": [
+  "wfm_call",
+  "wfm_describe_op",
+  "wfm_list_ops",
+  "wfm_refresh",
+  "wfm_stands"
+ ]
+}

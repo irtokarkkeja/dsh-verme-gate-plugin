@@ -458,7 +458,10 @@ check('проверка обновлений: конфиг (вкл/репо/ке
   && source.includes('updateCheckMs: z.number().min(0).default(86400000)')
   && source.includes('updateTimeoutMs: z.number().default(5000)')
   && source.includes('update: updatePeek(),')
-  && source.includes('plugin: { version: SELF_VERSION, testedDsh: DSH_TESTED_VERSIONS, testedNote: DSH_TESTED_NOTE }'))
+  && source.includes("plugin: { version: SELF_VERSION, testedDsh: DSH_TESTED_VERSIONS, testedNote: DSH_TESTED_NOTE, diskVersion: detectDiskSelfVersion(), staleCode: detectDiskSelfVersion() !== null && detectDiskSelfVersion() !== SELF_VERSION }")
+  && source.includes('function detectDiskSelfVersion()')
+  && source.includes('diskVersion: detectDiskSelfVersion(),')
+  && source.includes('staleCode: detectDiskSelfVersion() !== null && detectDiskSelfVersion() !== SELF_VERSION,'))
 check('проверка обновлений в UI: чип рядом с бюджетом и карточка в настройках',
   client.includes('function UpdateChip()')
   && client.includes('function UpdateCard()')
@@ -540,6 +543,11 @@ try {
     fileURLToPath(new URL('test/route-diagnostics.test.mjs', here)),
     fileURLToPath(new URL('test/fallback-context.test.mjs', here)),
     fileURLToPath(new URL('test/sso.test.mjs', here)),
+    // Пресет аналитика: композиция, allowlist и контракт промпта/скилла. Без них релизный гейт
+    // зелёный при красных analyst-тестах (ревью 0.5.4).
+    fileURLToPath(new URL('test/analyst-preset.test.mjs', here)),
+    fileURLToPath(new URL('test/analyst-content.test.mjs', here)),
+    fileURLToPath(new URL('test/analyst-write-approval.test.mjs', here)),
   ]
   const missing = testFiles.filter((path) => !existsSync(path))
   if (missing.length > 0) throw new Error('тесты не приехали в пакет: ' + missing.join(', ')

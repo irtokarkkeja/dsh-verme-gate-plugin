@@ -74,6 +74,29 @@
 </div>
 
 <div class="card">
+  <h2 style="margin-top:0">Пресет настройщика WFM</h2>
+  <div class="hint">Готовый агент по настройке WFM: промпт настройщика и свои навыки. Тумблер только
+  добавляет или убирает этот пресет — стандартные пресеты профиля не трогаем.</div>
+  <div class="row">
+    <label><input type="checkbox" id="presetToggle"> включить пресет настройщика WFM</label>
+    <span id="presetState" class="g"></span>
+  </div>
+  <div class="hint" id="presetHint"></div>
+</div>
+
+<div class="card">
+  <h2 style="margin-top:0">Аналитик Verme</h2>
+  <div class="hint">Аналитик Verme: требования и правила по EvaTeam, документация через
+  <span class="mono">eva-docs-write</span>, публикация только после подтверждения. Свой allowlist MCP:
+  чтение доказательств и запись в Еву, без исполнения кода и без правки PDM.</div>
+  <div class="row">
+    <label><input type="checkbox" id="analystToggle"> включить пресет «Аналитик Verme»</label>
+    <span id="analystState" class="g"></span>
+  </div>
+  <div class="hint" id="analystHint"></div>
+</div>
+
+<div class="card">
   <h2 style="margin-top:0">MCP-серверы за шлюзом</h2>
   <div class="hint">Список — из реестра шлюза ключом активного токена (<span class="mono">GET /v1/mcp/server</span>):
   шлюз отдаёт только разрешённые ключу серверы. Каждый смонтированный сервер = строка
@@ -129,7 +152,9 @@ function msg(text, bad) {
   el.innerHTML = text ? '<span class="' + (bad ? 'bad' : 'ok') + '">' + esc(text) + '</span>' : '';
 }
 async function api(path, options) {
-  const response = await fetch(base + path, Object.assign({ headers: { 'content-type': 'application/json' } }, options || {}));
+  const headers = { 'content-type': 'application/json' };
+  if ((options || {}).method === 'POST') headers['x-verme-fence'] = '1'; // POST-фенс (шов P1-1)
+  const response = await fetch(base + path, Object.assign({ headers: headers }, options || {}));
   const text = await response.text();
   let value;
   try { value = text ? JSON.parse(text) : {} } catch (e) { value = { error: text }; }
@@ -198,7 +223,8 @@ function banner() {
     items.push('<div class="b-item b-warn">применение токена в работе: MCP-тулзы временно запрещены всем агентам (fail-closed)</div>');
   }
   const models = state.models || {};
-  if (models.route && models.route.error) items.push('<div class="b-item b-bad">модели шлюза не подключены: ' + esc(models.route.error) + '</div>');
+  if (models.route && models.route.conflict) items.push('<div class="b-item b-warn">модели шлюза: провайдер "' + esc(models.route.conflict) + '" уже объявлен в cordis.patch.yml (llm-pi-ai) — работает его статический список, живой каталог gate недоступен. Уберите config.providers.' + esc(models.route.conflict) + ' из патча и перезапустите DSH.</div>');
+  else if (models.route && models.route.error) items.push('<div class="b-item b-bad">модели шлюза не подключены: ' + esc(models.route.error) + '</div>');
   if (models.keyState === 'config-invalid') items.push('<div class="b-item b-bad">' + esc(models.error) + '</div>');
   else if (models.keyState === 'error' || models.keyState === 'no-key') items.push('<div class="b-item b-warn">модели: ' + esc(models.error) + '</div>');
   if (models.degraded) items.push('<div class="b-item b-warn">models[] токена не пересекается с правами ключа — каталог развёрнут до прав ключа</div>');
@@ -215,11 +241,45 @@ function banner() {
       + (retry.lastError ? ': ' + esc(retry.lastError) : '') + ' (ручной /api/refresh сбрасывает таймер)</div>');
   }
   if (state.phase === 'degraded' && state.lastError) items.push('<div class="b-item b-bad">деградация: ' + esc(state.lastError) + '</div>');
+  if (state.plugin && state.plugin.staleCode === true) {
+    items.push('<div class="b-item b-warn">обновление не применилось к живому коду: на диске v' + esc(state.plugin.diskVersion || '?')
+      + ', исполняется v' + esc(state.plugin.version || '?') + ' — рестартуйте DSH</div>');
+  }
   document.getElementById('banner').innerHTML = items.join('');
 }
 function render() {
   if (!state) return;
   banner();
+  const preset = state.preset || {};
+  const presetToggle = document.getElementById('presetToggle');
+  if (presetToggle) {
+    presetToggle.checked = preset.enabled === true;
+    const stateCell = document.getElementById('presetState');
+    stateCell.innerHTML = preset.active
+      ? '<span class="pill s-mounted">зарегистрирован</span>'
+      : (preset.error ? '<span class="pill s-failed">' + esc(preset.error) + '</span>'
+        : '<span class="pill s-not-mounted">не зарегистрирован</span>');
+    const missing = (preset.missingTools || []);
+    document.getElementById('presetHint').innerHTML = missing.length
+      ? 'нет тулзов из ожидаемых промптом: <span class="mono">' + esc(missing.join(', ')) + '</span>'
+      : 'ожидаемые промптом тулзы есть в каталоге хоста';
+  }
+  const analyst = preset.analyst || {};
+  const analystToggle = document.getElementById('analystToggle');
+  if (analystToggle) {
+    analystToggle.checked = analyst.enabled === true;
+    document.getElementById('analystState').innerHTML = analyst.active
+      ? '<span class="pill s-mounted">зарегистрирован</span>'
+      : (analyst.broken ? '<span class="pill s-failed">' + esc(analyst.broken) + '</span>'
+        : (analyst.error ? '<span class="pill s-failed">' + esc(analyst.error) + '</span>'
+          : '<span class="pill s-not-mounted">не зарегистрирован</span>'));
+    const filter = analyst.toolFilter || {};
+    document.getElementById('analystHint').innerHTML = Number(filter.snapshotServers || 0) > 0
+      ? 'allowlist пресета: ' + filter.snapshotServers + ' серверов / ' + filter.snapshotTools + ' тулзов'
+        + ' (источник: ' + esc(filter.source || 'снимок') + ')'
+      : 'allowlist пресета подгрузится при следующем старте плагина';
+  }
+
   document.getElementById('activeLabel').textContent = state.activeToken || '(не выбран)';
   const activeToken = state.tokens.filter(function (t) { return t.active; })[0];
   document.getElementById('activeMeta').textContent = 'поколение ' + state.generation
@@ -358,6 +418,30 @@ async function switchToken(tokenId) {
     msg('не переключено: ' + error.message, true);
   }
 }
+async function togglePreset(enabled) {
+  try {
+    msg(enabled ? 'включаю пресет …' : 'выключаю пресет …');
+    state = await api('/api/agent-preset', { method: 'POST', body: JSON.stringify({ enabled: enabled }) });
+    render();
+    msg(enabled ? 'пресет включён — он появится в селекторе пресетов' : 'пресет выключен');
+  } catch (error) {
+    msg('пресет: ' + error.message, true);
+    render();
+  }
+}
+async function toggleAnalyst(enabled) {
+  try {
+    msg(enabled ? 'включаю аналитика …' : 'выключаю аналитика …');
+    state = await api('/api/analyst-preset', { method: 'POST', body: JSON.stringify({ enabled: enabled }) });
+    render();
+    msg(enabled ? 'аналитик включён — он появится в селекторе пресетов' : 'аналитик выключен');
+  } catch (error) {
+    msg('аналитик: ' + error.message, true);
+    render();
+  }
+}
+document.getElementById('presetToggle').onchange = function () { togglePreset(this.checked); };
+document.getElementById('analystToggle').onchange = function () { toggleAnalyst(this.checked); };
 document.getElementById('refresh').onclick = load;
 load();
 setInterval(load, 5000);

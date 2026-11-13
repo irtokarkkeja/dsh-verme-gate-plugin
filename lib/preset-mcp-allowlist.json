@@ -1,0 +1,86 @@
+{
+ "coderead": [
+  "ep_verme_docs_list_client_extension_points",
+  "ep_verme_docs_list_clients",
+  "ep_verme_docs_list_shared_extension_points",
+  "ep_verme_docs_pdm_history",
+  "ep_verme_docs_read_header",
+  "ep_wfmportal_custom_code_lookup",
+  "repo_find_branches",
+  "repo_read"
+ ],
+ "coderunner": [
+  "coderunner_find",
+  "coderunner_get"
+ ],
+ "codesearch": [
+  "api",
+  "call_tree",
+  "callers",
+  "changed",
+  "class",
+  "dependents",
+  "deps",
+  "find_file",
+  "hierarchy",
+  "implementations",
+  "imports",
+  "module",
+  "outline",
+  "refs",
+  "search",
+  "symbol",
+  "usages"
+ ],
+ "evateam": [
+  "evateam_get_attachments",
+  "evateam_get_comments",
+  "evateam_get_document",
+  "evateam_semantic_search"
+ ],
+ "redmine": [
+  "ep_redmine_extension_settings",
+  "redmine_download",
+  "redmine_issue_github_urls",
+  "redmine_request",
+  "redmine_search",
+  "redmine_whoami"
+ ],
+ "sql": [
+  "execute_select",
+  "get_table_schema",
+  "list_databases",
+  "list_tables",
+  "search_objects"
+ ],
+ "sqlwrite": [
+  "deploy_ep_from_master",
+  "execute_dml"
+ ],
+ "wfm": [
+  "wfm_call",
+  "wfm_describe_op",
+  "wfm_list_ops",
+  "wfm_refresh",
+  "wfm_stands"
+ ],
+ "workspace": [
+  "ws_find",
+  "ws_grep",
+  "ws_list",
+  "ws_list_chat_images",
+  "ws_read",
+  "ws_read_doc",
+  "ws_read_docx",
+  "ws_read_image",
+  "ws_read_image_text",
+  "ws_read_many",
+  "ws_read_pdf",
+  "ws_read_pptx",
+  "ws_read_xls",
+  "ws_read_xlsx",
+  "ws_stat",
+  "ws_tree",
+  "ws_whoami"
+ ]
+}

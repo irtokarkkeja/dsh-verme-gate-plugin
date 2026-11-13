@@ -65,6 +65,13 @@ import { applyRefWithLock } from './lib/credentials-emergency.js'
 import { validatePathValue } from './lib/paths.js'
 import { hostInstallRoots, findHostDshDir, hostModuleUrl, resolveHostPackage } from './lib/host-packages.js'
 import { SsoConnector } from './lib/sso.js'
+import { createPresetSwitch, PRESET_DESCRIPTION, PRESET_ID, PRESET_NAME, SNAPSHOT_DSH_VERSION } from './lib/agent-preset.js'
+import { ANALYST_PRESET_DESCRIPTION, ANALYST_PRESET_ID, ANALYST_PRESET_NAME, analystPresetDefinition } from './lib/analyst-preset.js'
+import { DEFAULT_EXCLUDED_SERVERS, normalizeExcluded, splitExcluded } from './lib/server-filter.js'
+import { collectPresetRows, mergeRoster } from './lib/preset-roster.js'
+import { HASH_LENGTH, MAX_PUBLIC_NAME_LENGTH, SERVER_NAME_PATTERN, createPresetFilters, deniedByPreset, deniedForAnyPreset, presetResourceDenied, publicToolName } from './lib/preset-mcp-filter.js'
+import { resolvePreset } from './lib/preset-resolve.js'
+import { loadSnapshot } from './lib/preset-snapshot.js'
 
 const LOG_PREFIX = '[verme-gate]'
 /** POSIX-identifier credential-ref (копия REF_PATTERN, PKG/dsh-credentials/lib/index.js:13). */
@@ -72,11 +79,34 @@ const REF_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 /** Пространство имён credential-ref'ов плагина: чужие ref'ы писать запрещено (ревью P1-2/F2). */
 const OWN_REF_PREFIX = 'MCP_ACCESS_'
 /** Контракт имени функции DeepSeek (PKG/dsh-mcp-client/lib/index.js:63-71). */
-const MAX_PUBLIC_NAME_LENGTH = 64
 const INVALID_NAME_CHARS = /[^A-Za-z0-9_-]/g
-const HASH_LENGTH = 12
-/** serverName mcp-client: ^[A-Za-z0-9_-]{1,32}$ (PKG/dsh-mcp-client/lib/index.js:767,782). */
-const SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,32}$/
+/**
+ * Тулзы, на которые опирается промпт «Ассистента настройки WFM» (схема имён DSH).
+ * Нужны не для монтирования (MCP поднимает сам плагин по правам ключа), а для честного ответа
+ * «чего у меня нет»: состояние перечисляет недостающие, вместо того чтобы агент их выдумывал.
+ */
+const PRESET_EXPECTED_TOOLS = [
+  { server: 'sqlwrite', tool: 'execute_dml' },
+  { server: 'sqlwrite', tool: 'deploy_ep_from_master' },
+].map(({ server, tool }) => publicToolName(server, server + '-' + tool))
+/**
+ * Пресет → снимок allowlist его MCP-тулзов. Сейчас один пресет; следующий добавит свою строку
+ * (файл снимка + запись здесь), потому что список принадлежит пресету, а не профилю.
+ */
+const presetSnapshotLoaded = loadSnapshot({
+  presetId: PRESET_ID,
+  read: () => readFileSync(new URL('./lib/preset-mcp-allowlist.json', import.meta.url), 'utf8'),
+})
+const analystSnapshotLoaded = loadSnapshot({
+  presetId: ANALYST_PRESET_ID,
+  read: () => readFileSync(new URL('./lib/preset-analyst-allowlist.json', import.meta.url), 'utf8'),
+})
+const PRESET_ALLOW_SNAPSHOTS = {
+  [PRESET_ID]: presetSnapshotLoaded.snapshot,
+  [ANALYST_PRESET_ID]: analystSnapshotLoaded.snapshot,
+}
+/** Ошибки загрузки снимков: пустой снимок молча скрыл бы все MCP-тулзы пресета. */
+const PRESET_SNAPSHOT_ERRORS = [...presetSnapshotLoaded.errors, ...analystSnapshotLoaded.errors]
 /** Страница плагина: один-два сегмента пути, без '/' и без конфликта с /api и статикой клиента. */
 const PAGE_PATH_PATTERN = /^\/[a-z0-9][a-z0-9-]{1,31}(\/[a-z0-9][a-z0-9-]{1,31})?$/
 /** Ротация журнала по умолчанию (ревью F9): 1 МиБ, одна архивная копия. */
@@ -352,6 +382,30 @@ export const Config = z.object({
   /** Путь страницы (exact-route веб-сервера), например /verme-gate. */
   pagePath: z.string().default('/verme-gate'),
   /**
+   * Пресет «Ассистент настройки WFM» (композиция на базе ptc). По умолчанию ВЫКЛЮЧЕН: включение —
+   * переключателем на странице плагина, значение живёт в stateFile и перекрывает это поле.
+   */
+  agentPreset: z.boolean().default(false),
+  /**
+   * Пресет «Аналитик Verme» (композиция с документацией Евы). По умолчанию ВКЛЮЧЁН: аналитик нужен
+   * сразу после установки. Тумблер на странице плагина перекрывает значение через stateFile.
+   */
+  analystPreset: z.boolean().default(true),
+  /**
+   * Перекрыть список тулзов пресета готовыми шаблонами публичных имён (поддерживается `*`), например
+   * `mcp__codesearch__*`. Пусто (по умолчанию) — берётся снимок allowlist'а LibreChat-агента из
+   * `lib/preset-mcp-allowlist.json`. Всё MCP-шное, что не подошло, скрывается у агента пресета через
+   * ctx.tools.restrict: фильтр действует только в сессиях этого пресета, профиль и другие пресеты
+   * не затрагивает.
+   */
+  presetMcpAllow: z.dict(z.array(z.string())).default({}),
+  /**
+   * Серверы шлюза, которые НЕ монтируем: SSO-ключ выдаётся на команду, и в грантах лежит `workspace`
+   * (MCP работы с файлами сессии). В DSH файлы — нативные tool-fs, поэтому сервер только раздувает
+   * список тулзов. Правило действует и для пресета «Ассистент настройки WFM».
+   */
+  excludeServers: z.array(z.string()).default([...DEFAULT_EXCLUDED_SERVERS]),
+  /**
    * Файл состояния активного токена; по умолчанию $DSH_HOME/storages/dsh-mcp-access.json —
    * имя оставлено историческим НАМЕРЕННО: переименование осиротило бы состояние существующих
    * установок (активный токен и выбор серверов потерялись бы при обновлении плагина).
@@ -495,22 +549,6 @@ export const Config = z.object({
   /** Таймаут запроса к GitHub за тегами, мс. */
   updateTimeoutMs: z.number().default(5000),
 })
-
-/**
- * Публичное имя MCP-тулза — точная копия алгоритма PKG/dsh-mcp-client/lib/index.js:85-100:
- * mcp__<server>__<raw>, нормализация в [A-Za-z0-9_-]{1,64}, при потере — 12 hex sha256.
- *
- * @param {string} serverName - неймспейс сервера.
- * @param {string} rawName - имя тулза на стороне шлюза.
- * @returns {string} model-facing имя тулза.
- */
-function publicToolName(serverName, rawName) {
-  const joined = 'mcp__' + serverName + '__' + rawName
-  const normalized = joined.replace(INVALID_NAME_CHARS, '_')
-  if (normalized === joined && normalized.length <= MAX_PUBLIC_NAME_LENGTH) return normalized
-  const hash = createHash('sha256').update(serverName + '\u0000' + rawName).digest('hex').slice(0, HASH_LENGTH)
-  return normalized.slice(0, MAX_PUBLIC_NAME_LENGTH - HASH_LENGTH - 1) + '_' + hash
-}
 
 /**
  * Открыть страницу входа в браузере ХОСТА — best effort.
@@ -670,6 +708,32 @@ function normalizeConfig(config) {
  * @param {object} ctx - корневой контекст композиции.
  * @param {object} config - валидированный Config.
  */
+/**
+ * Версия цели на диске профиля ($DSH_HOME/profiles/<profile>/node_modules/verme-gate/package.json):
+ * свежее чтение на каждый вызов. В отличие от SELF_VERSION (константа импорта) показывает, какая
+ * версия ПОЛУЧЕНА установщиком — расхождение с SELF_VERSION = код в процессе устарел, нужен рестарт.
+ * null — DSH_HOME/профиль не определить или gate ещё не установлен.
+ */
+let diskSelfCache = { value: null, at: 0 }
+function detectDiskSelfVersion() {
+  const now = Date.now()
+  if (now - diskSelfCache.at < 2000) return diskSelfCache.value
+  let value = null
+  try {
+    const dshHome = String(process.env.DSH_HOME || '')
+    if (dshHome !== '') {
+      let profile = 'web'
+      const flagIndex = process.argv.indexOf('--profile')
+      if (flagIndex > 0 && typeof process.argv[flagIndex + 1] === 'string') profile = process.argv[flagIndex + 1]
+      const manifestPath = join(dshHome, 'profiles', profile, 'node_modules', 'verme-gate', 'package.json')
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+      if (typeof manifest.version === 'string') value = manifest.version
+    }
+  } catch { value = null }
+  diskSelfCache = { value, at: now }
+  return value
+}
+
 export function apply(ctx, config) {
   const cfg = config || {}
   const catalog = normalizeConfig(cfg)
@@ -841,6 +905,8 @@ export function apply(ctx, config) {
     registry: new Map(),
     /** Состав последнего удачного реестра: по нему рисуются строки, когда реестра нет («Отключить»). */
     lastServerNames: [],
+    /** Серверы, исключённые правилом excludeServers (не монтируются даже при гранте ключа). */
+    excludedServers: normalizeExcluded(cfg.excludeServers),
     /** serverName → { serverId, alias, required, missingCount, setupUrl } (GET /v1/mcp/user-env-vars/status). */
     envStatus: new Map(),
     /** Синтезированные серверы реестра, которых нет в конфиге (неймспейс = имя шлюза). */
@@ -852,6 +918,30 @@ export function apply(ctx, config) {
     registryAt: 0,
     /** agent → { label, agent, ctx, scope, hidden:Set, disposers:[] } */
     agents: new Map(),
+    /** sessionId → id пресета (из заголовка сессии и из события agent-preset/selected). */
+    agentPresetBySession: new Map(),
+    /** Агенты, у которых пресет не разрешился: предупреждение пишем один раз на агента. */
+    presetUnknownWarned: new Set(),
+    /** Включён ли пресет «Ассистент настройки WFM» (stateFile перекрывает конфиг). */
+    agentPresetEnabled: cfg.agentPreset === true,
+    /** Зарегистрирован ли пресет в реестре прямо сейчас. */
+    agentPresetActive: false,
+    /** Последняя ошибка регистрации пресета ('' — ошибки нет). */
+    agentPresetError: '',
+    /** Диагностика из реестра: композиция пресета не активировалась ('' — активировалась). */
+    agentPresetBroken: '',
+    /** Включён ли пресет «Аналитик Verme» (stateFile перекрывает конфиг). */
+    analystPresetEnabled: cfg.analystPreset === true,
+    /** Зарегистрирован ли пресет-аналитик в реестре прямо сейчас. */
+    analystPresetActive: false,
+    /** Последняя ошибка регистрации пресета-аналитика ('' — ошибки нет). */
+    analystPresetError: '',
+    /** Диагностика реестра по пресету-аналитику ('' — композиция активировалась). */
+    analystPresetBroken: '',
+    /** Предупреждения пресета: например, снимок композиции снят с другой версии DSH. */
+    agentPresetWarnings: [],
+    /** Пресеты, скрытые из селектора: presetId, чья строка загрузчика выключена (переживает рестарт). */
+    hiddenPresets: [],
     lastError: '',
     /** Предупреждения о снимке ref'а (R2): ref уже был подменён до нас / снимок UNKNOWN. */
     snapshotWarnings: [],
@@ -2279,7 +2369,14 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
     }
     state.registryError = ''
     state.registryAt = Date.now()
-    state.registry = new Map(registry.servers.map((server) => [server.name, server]))
+    // Правило excludeServers: серверы из списка не монтируем, даже если ключ их разрешает.
+    const filtered = splitExcluded(registry.servers.map((server) => server.name), state.excludedServers)
+    state.registry = new Map(registry.servers
+      .filter((server) => !filtered.removed.includes(server.name))
+      .map((server) => [server.name, server]))
+    if (filtered.removed.length > 0) {
+      journal('servers: исключены правилом excludeServers [' + filtered.removed.join(',') + ']')
+    }
     // Запомнить состав: если дальше случится «Отключить» или реестр упадёт, строки не исчезнут.
     const composition = [...state.registry.keys()]
     if (composition.join('\u0000') !== state.lastServerNames.join('\u0000')) {
@@ -2527,7 +2624,10 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
    * /api/state (`models.route.error`) и /api/diag, чтобы поломка была видна в UI
    * без logFile (на Windows журнал по умолчанию не пишется, и молчаливый catch прятал её).
    */
-  const gatewayRoute = { installed: false, handle: null, providerId: '', error: '', piAi: '' }
+  /** conflict: '' | id провайдера — тот же id объявлен и в патче профиля (llm-pi-ai):
+   *  это ДЕГРАДАЦИЯ (статический список патча работает), а не поломка — красный баннер
+   *  «модели шлюза не подключены» на неё врал (наблюдение 2026-11-10, стенд :3090). */
+  const gatewayRoute = { installed: false, handle: null, providerId: '', error: '', conflict: '', piAi: '' }
 
   const installGatewayRoute = async () => {
     if (gatewayRoute.disposed || gatewayRoute.installed || !modelSyncEnabled) return
@@ -2616,12 +2716,24 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
         gatewayRoute.providerId = providerId
         gatewayRoute.installed = true
         gatewayRoute.error = ''
+        gatewayRoute.conflict = ''
         journal('models: own route "' + providerId + '" registered, api=openai-completions (каталог живой: getModels)')
       } catch (error) {
-        gatewayRoute.error = messageOf(error)
+        const text = messageOf(error)
         cleanup()
-        log('warn', 'llm route "' + providerId + '": ' + gatewayRoute.error)
-        journal('ERROR llm route "' + providerId + '": ' + gatewayRoute.error)
+        if (/already registered/i.test(text)) {
+          // Тот же providerId объявлен и в патче профиля (llm-pi-ai): маршрутизация живёт
+          // на статическом списке патча, наш живой каталог не поднять. Это НЕ поломка —
+          // красный баннер заменяем жёлтой подсказкой (state.route.conflict).
+          gatewayRoute.error = ''
+          gatewayRoute.conflict = providerId
+          log('warn', 'llm route "' + providerId + '": провайдер уже объявлен в патче профиля (llm-pi-ai) — работает его статический список; уберите config.providers.' + providerId + ' из cordis.patch.yml и перезапустите DSH, чтобы gate вёл живой каталог')
+          journal('WARN llm route "' + providerId + '": already registered in profile patch — degraded, not broken')
+        } else {
+          gatewayRoute.error = text
+          log('warn', 'llm route "' + providerId + '": ' + gatewayRoute.error)
+          journal('ERROR llm route "' + providerId + '": ' + gatewayRoute.error)
+        }
       }
     })()
     gatewayRoute.installing = operation
@@ -2901,18 +3013,29 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
 
   /* ─────────────────────── M2: гейт MCP-тулзов по агенту ─────────────────────── */
 
-  /** Все mcp__-имена глобального слоя (реестр тулзов — источник правды). */
-  const globalMcpToolNames = () => {
+  /** Ошибка чтения реестра на последнем проходе: пустой список имён — не «нечего запрещать». */
+  const registryState = { error: '', failedPasses: 0 }
+
+  /**
+   * Все имена глобального слоя тулзов (реестр — источник правды).
+   * @returns {{names: string[], failed: boolean}} имена и признак отказа реестра.
+   */
+  const registryNames = () => {
     let schemas = []
     try {
       schemas = ctx.tools.schemas()
     } catch (error) {
-      log('warn', 'ctx.tools.schemas() отказал: ' + messageOf(error))
-      return []
+      registryState.error = messageOf(error)
+      registryState.failedPasses += 1
+      log('warn', 'ctx.tools.schemas() отказал: ' + registryState.error)
+      return { names: [], failed: true }
     }
-    return schemas
-      .map((schema) => schema.name)
-      .filter((toolName) => typeof toolName === 'string' && toolName.startsWith('mcp__'))
+    registryState.error = ''
+    registryState.failedPasses = 0
+    return {
+      names: schemas.map((schema) => schema.name).filter((toolName) => typeof toolName === 'string'),
+      failed: false,
+    }
   }
 
   /**
@@ -2934,11 +3057,11 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
     }
     return false
   }
-
   /**
-   * Принадлежит ли имя серверу, которым плагин управляет (сейчас или в прошлых поколениях).
-   * @param {string} publicName - model-facing имя тулза.
-   * @returns {boolean} true — имя нашего сервера.
+   * Управляемый ли MCP-тулз: сервер когда-либо был под управлением плагина (гранты или текущие
+   * монтирования). Чужие mcp__-серверы других плагинов не трогаем — это не наша зона.
+   * @param {string} publicName - model-facing имя.
+   * @returns {boolean} true — тулз управляется плагином.
    */
   const isManagedTool = (publicName) => {
     for (const serverName of state.everManaged) {
@@ -2949,9 +3072,119 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
     }
     return false
   }
+  /** Все mcp__-имена глобального слоя (реестр тулзов — источник правды). */
+  const globalMcpToolNames = () => {
+    const listed = registryNames()
+    if (listed.failed) return []
+    return listed.names.filter((toolName) => toolName.startsWith('mcp__'))
+  }
+
+  /**
+   * Resource-тулзы, которые надо запретить вдобавок к фильтру пресета (см. lib/preset-mcp-filter.js:
+   * они вне неймспейса mcp__ и дотягиваются до скрытых серверов). Запрещаем только зарегистрированные:
+   * restrict() падает на именах, которых в реестре нет.
+   * @returns {string[]} имена к запрету.
+   */
+  const registeredResourceTools = () => {
+    const listed = registryNames()
+    if (listed.failed) return []
+    return presetResourceDenied(listed.names)
+  }
+
+  /**
+   * Предупреждения о конфигурации фильтра: видны в /api/state, а не только в логе.
+   * Скрытая ловушка конфига опаснее ошибки в коде — оператор её не увидит.
+   * @returns {string[]} предупреждения.
+   */
+  const presetConfigWarningsOf = () => {
+    const warnings = []
+    for (const [presetId, patterns] of Object.entries(cfg.presetMcpAllow || {})) {
+      if (!Array.isArray(patterns) || patterns.length === 0) continue
+      for (const pattern of patterns) {
+        const value = String(pattern)
+        if (value.trim() !== value) warnings.push(presetId + ': шаблон с пробелами по краям не сработает: ' + JSON.stringify(value))
+        if (value === '*' || value === 'mcp__*') warnings.push(presetId + ': шаблон ' + value + ' разрешает ВСЕ MCP-тулзы — фильтр пресета выключен')
+        else if (!value.startsWith('mcp__')) warnings.push(presetId + ': шаблон не про MCP-имена и не сработает: ' + value)
+      }
+      const filter = presetFilters.get(presetId)
+      if (filter !== undefined && filter.source === 'config') {
+        warnings.push(presetId + ': шаблоны заменяют снимок целиком, а не дополняют его (' + patterns.length + ' шт.)')
+        warnings.push(presetId + ': шаблон с длинным именем не совпадёт — в реестре у него хеш-суффикс, смотри matchedSample')
+      }
+    }
+    return warnings
+  }
+
+  /**
+   * Фильтры MCP-тулзов по пресетам: у каждого пресета свой список — снимок LibreChat-агента
+   * (`PRESET_ALLOW_SNAPSHOTS`) либо шаблоны из конфига (`presetMcpAllow` по id пресета).
+   * Логика живёт в `lib/preset-mcp-filter.js`: чистая, без ctx, поэтому проверяется поведением.
+   */
+  const presetFilters = createPresetFilters({ snapshots: PRESET_ALLOW_SNAPSHOTS, config: cfg.presetMcpAllow })
+
+  /**
+   * Управляемые MCP-имена из текущего реестра — тот же набор, по которому гейт строит запреты.
+   * @returns {string[]} model-facing имена.
+   */
+  const managedMcpNames = () => {
+    const names = []
+    for (const toolName of globalMcpToolNames()) {
+      if (isManagedTool(toolName)) names.push(toolName)
+    }
+    return names
+  }
+
+  /**
+   * Отчёт о фильтре пресета для /api/state: откуда список и сколько имён он разрешает
+   * в текущем реестре (а не сколько строк лежит в файле).
+   * @param {string} [presetId] - пресет (по умолчанию наш основной).
+   * @returns {object} описание фильтра.
+   */
+  const describePresetFilter = (presetId = PRESET_ID) => {
+    const filter = presetFilters.get(presetId)
+    if (filter === undefined) {
+      return { preset: presetId, source: 'none', patterns: [], snapshotServers: 0, snapshotTools: 0, matched: 0, matchedSample: [] }
+    }
+    return filter.describe(managedMcpNames())
+  }
 
   /** Реентрантность: restrict() синхронно эмитит tools/change — гасим повторный вход. */
   const applyGuard = { active: false, dirty: false }
+  /**
+   * Какой пресет у сессии этого агента.
+   *
+   * Источник правды — проекция сессии `agentPreset` (её ведёт реестр пресетов): она помнит и выбор
+   * после создания сессии, и переживает рестарт. Заголовок сессии ненадёжен — он фиксирует только
+   * пресет НА МОМЕНТ создания; карта из события `agent-preset/selected` — запасной путь, когда
+   * проекций в профиле нет. Пустая строка — пресет не при чём (обычная сессия профиля).
+   * @param {object} record - запись агента.
+   * @returns {string} id пресета.
+   */
+  const presetOf = (record) => {
+    const session = record.agent === undefined || record.agent === null ? undefined : record.agent.session
+    const sessionId = String((session && session.id) || '')
+    return resolvePreset({
+      project: () => {
+        if (session === undefined || session === null) return undefined
+        const projections = ctx.get('sessionProjections')
+        if (projections === undefined || projections === null || typeof projections.stateOf !== 'function') return undefined
+        return projections.stateOf(session, 'agentPreset')
+      },
+      sessionId,
+      chosen: state.agentPresetBySession,
+      header: () => {
+        const header = session === undefined || session === null ? undefined : session.header
+        return header === undefined || header === null ? undefined : header.agentPreset
+      },
+    })
+  }
+
+  /**
+   * Пресет сессии как строка (пустая — пресет не при чём либо его не удалось узнать).
+   * @param {object} record - запись агента.
+   * @returns {string} id пресета.
+   */
+  const presetOfRecord = (record) => presetOf(record).preset
 
   /**
    * Полный набор запретов агента: при барьере — все управляемые тулзы, иначе всё вне грантов.
@@ -2960,7 +3193,6 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
    * @returns {string[]} имена к запрету.
    */
   const desiredDenied = (record) => {
-    void record
     // Имена берём ТОЛЬКО из текущего реестра: tools.restrict() валидирует их и падает на тех,
     // которых в реестре уже нет (сервер размонтирован). Исторические имена (knownManagedTools)
     // нужны диагностике и барьеру: подмешать их в deny значит навсегда заморозить слой запретов —
@@ -2972,7 +3204,45 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
       state.knownManagedTools.add(toolName)
     }
     if (state.barrier) return names
-    return names.filter((toolName) => !toolAllowed(toolName))
+    if (registryState.error !== '') {
+      // Реестр не читается: пустой список имён означает не «запрещать нечего», а «мы не знаем, что
+      // запрещать». Снять слой значит открыть доступ и оставить отчёт зелёным — держим что стоит.
+      state.gateErrors.set(String(record.label), 'реестр тулзов недоступен: ' + registryState.error)
+      settlePhase()
+      return [...record.hidden]
+    }
+    const deniedByGrants = names.filter((toolName) => !toolAllowed(toolName))
+    const resolved = presetOf(record)
+    if (!resolved.confident) {
+      // Пресет неизвестен (проекция бросила, запасных источников нет). Считать его пустым значит
+      // молча понизить слой: у сессии пресета 57 запретов превратились бы в 12 — fail-open без следа.
+      // Поэтому не трогаем то, что уже стоит, и говорим об этом один раз.
+      if (record.hidden.size > 0) {
+        const label = String(record.label)
+        if (!state.presetUnknownWarned.has(label)) {
+          state.presetUnknownWarned.add(label)
+          log('warn', 'пресет сессии неизвестен (проекция недоступна): слой запретов оставлен как есть — ' + label)
+          journal('gate preset=unknown agent=' + label + ' решение=оставить прошлый набор')
+        }
+        return [...record.hidden]
+      }
+      // Прошлого знания нет (первый проход после старта): неизвестность не должна открывать
+      // доступ, поэтому запрещаем всё, что не разрешает ни один пресет. Для известного пресета
+      // следующий проход пересчитает набор по его собственному фильтру.
+      state.gateErrors.set(String(record.label), 'пресет сессии неизвестен: скрыто по объединению фильтров')
+      settlePhase()
+      return [...new Set([...deniedByGrants, ...deniedForAnyPreset(presetFilters, names), ...registeredResourceTools()])]
+    }
+    // Фильтр пресета: у сессий нашего пресета к грантам добавляется его собственный список.
+    // Живёт здесь, а не в композиции пресета, потому что гейт уже держит scoped ctx каждого агента
+    // и умеет пересчитываться при смене грантов; второй механизм только раздвоил бы правду.
+    // Не только наш пресет: любой, для которого есть фильтр (снимок или шаблоны из конфига).
+    // Раньше стояло сравнение с PRESET_ID, и пресет, добавленный через presetMcpAllow, фильтра не
+    // получал вовсе — конфиг работал в отчёте, но не в гейте (находка ревью 0.4.2).
+    if (!presetFilters.has(resolved.preset)) return deniedByGrants
+    const deniedForPreset = deniedByPreset(presetFilters, resolved.preset, names)
+    // Плюс resource-тулзы: они вне неймспейса mcp__ и дотягиваются до скрытых серверов.
+    return [...new Set([...deniedByGrants, ...deniedForPreset, ...registeredResourceTools()])]
   }
 
   /**
@@ -3058,7 +3328,26 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
     state.agentsSeen = live.length
     state.agentsGated = gated
     state.agentsUngated = ungated
-    return { candidates: live.length, gated, ungated, records: state.agents.size }
+    // Поимённо — чтобы фильтр пресета был виден снаружи: сколько тулзов скрыто у агента и под каким
+    // пресетом он работает (без этого «фильтр работает» пришлось бы принимать на веру).
+    const details = [...state.agents.values()].map((record) => {
+      const preset = presetOfRecord(record)
+      const filter = presetFilters.get(preset)
+      const hidden = [...record.hidden]
+      const byPreset = filter === undefined ? [] : hidden.filter((toolName) => !filter.allows(toolName))
+      return {
+        label: record.label,
+        preset,
+        denied: hidden.length,
+        /** Фильтр пресета: сколько из скрытых имён скрыл именно он (остальное — гейт грантов). */
+        deniedByPreset: byPreset.length,
+        /** Образец из пресетной части: по нему видно, что скрыто именно фильтром, а не грантами. */
+        sample: (byPreset.length > 0 ? byPreset : hidden).slice(0, 5),
+        /** Ошибка установки слоя запретов у этого агента (пусто — слой на месте). */
+        gateError: state.gateErrors.get(record.label) === undefined ? null : state.gateErrors.get(record.label),
+      }
+    })
+    return { candidates: live.length, gated, ungated, records: state.agents.size, details }
   }
 
   /** Снять все наши слои restrict у агента. */
@@ -3137,6 +3426,10 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
           reconcileGates(record)
         } catch (error) {
           log('warn', 'гейт агента упал: ' + messageOf(error))
+          // Раньше исключение вне restrict (разрешение пресета, реестр) оставалось только в логе:
+          // экран рапортовал «всё под гейтом», хотя проход упал. Теперь это состояние.
+          state.gateErrors.set(String(record.label), 'проход гейта упал: ' + messageOf(error))
+          settlePhase()
         }
       }
     } finally {
@@ -3427,7 +3720,7 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
     // exists=false — файла ещё нет (первый запуск): работаем на конфиге. exists=true при activeToken:'' —
     // это решение человека «Отключить», и оно должно переживать рестарт: раньше cfg.activeToken
     // применялся ДО чтения файла, и отключение отменялось самим запуском.
-    const fallback = { exists: false, activeToken: null, tokens: [], hidden: [], serverNames: [] }
+    const fallback = { exists: false, activeToken: null, tokens: [], hidden: [], serverNames: [], agentPresetEnabled: null, analystPresetEnabled: null, hiddenPresets: [], excludedServers: [] }
     if (stateFile === '') return fallback
     let parsed
     try {
@@ -3442,6 +3735,9 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
       tokens: Array.isArray(parsed.tokens) ? parsed.tokens.map(normalizeUiToken).filter((token) => token !== undefined) : [],
       hidden: Array.isArray(parsed.hiddenTokens) ? parsed.hiddenTokens.map((id) => String(id)).filter((id) => id !== '') : [],
       serverNames: Array.isArray(parsed.serverNames) ? parsed.serverNames.map((name) => String(name)).filter((name) => name !== '') : [],
+      agentPresetEnabled: typeof parsed.agentPresetEnabled === 'boolean' ? parsed.agentPresetEnabled : null,
+      analystPresetEnabled: typeof parsed.analystPresetEnabled === 'boolean' ? parsed.analystPresetEnabled : null,
+      hiddenPresets: Array.isArray(parsed.hiddenPresets) ? parsed.hiddenPresets.map((item) => String(item)).filter((item) => item !== '') : [],
     }
   }
 
@@ -3463,6 +3759,10 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
     hiddenTokens: [...hiddenTokens],
     // Состав серверов переживает рестарт: без активного токена экран всё равно показывает строки с причиной.
     serverNames: [...state.lastServerNames],
+    excludedServers: [...state.excludedServers],
+    agentPresetEnabled: state.agentPresetEnabled,
+    analystPresetEnabled: state.analystPresetEnabled,
+    hiddenPresets: [...state.hiddenPresets],
     updatedAt: new Date().toISOString(),
   })
 
@@ -3786,6 +4086,10 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
       dsh: dshCompat,
       testedDsh: DSH_TESTED_VERSIONS,
       testedNote: DSH_TESTED_NOTE,
+      // Диагностика «обновил, а версия в статусе старая»: версия на диске профиля и флаг
+      // «исполняемый код отстаёт от диска» — честно показываем оба числа.
+      diskVersion: detectDiskSelfVersion(),
+      staleCode: detectDiskSelfVersion() !== null && detectDiskSelfVersion() !== SELF_VERSION,
       fetchedAt: Date.now(),
     }
     /**
@@ -3905,6 +4209,8 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
         dsh: dshCompat,
         testedDsh: DSH_TESTED_VERSIONS,
         testedNote: DSH_TESTED_NOTE,
+        diskVersion: detectDiskSelfVersion(),
+        staleCode: detectDiskSelfVersion() !== null && detectDiskSelfVersion() !== SELF_VERSION,
         fetchedAt: Date.now(),
       }
     }
@@ -4295,7 +4601,7 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
        */
       dsh: dshCompat,
       /** Версия плагина и проверенные версии DSH — чтобы экран не врал про «поддерживается». */
-      plugin: { version: SELF_VERSION, testedDsh: DSH_TESTED_VERSIONS, testedNote: DSH_TESTED_NOTE },
+      plugin: { version: SELF_VERSION, testedDsh: DSH_TESTED_VERSIONS, testedNote: DSH_TESTED_NOTE, diskVersion: detectDiskSelfVersion(), staleCode: detectDiskSelfVersion() !== null && detectDiskSelfVersion() !== SELF_VERSION },
       /** Кеш проверки обновлений (без сети); свежие данные отдаёт /api/update. */
       update: updatePeek(),
       phase: state.phase,
@@ -4323,6 +4629,53 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
         reason: record.reason, login: record.login, checkedAt: record.checkedAt, tokenRef: record.tokenRef,
       })),
       tokenRejected: [...state.tokenRejected],
+      /**
+       * Пресет «Ассистент настройки WFM»: состояние переключателя и чего из ожидаемого промптом
+       * реально нет в каталоге хоста — чтобы агент говорил «нет тулза», а не выдумывал вызов.
+       */
+      preset: {
+        id: PRESET_ID,
+        name: PRESET_NAME,
+        description: PRESET_DESCRIPTION,
+        enabled: state.agentPresetEnabled,
+        active: state.agentPresetActive,
+        error: state.agentPresetError,
+        broken: state.agentPresetBroken,
+        /** Соседний пресет «Аналитик Verme»: свой тумблер, своя ошибка, свой allowlist. */
+        analyst: {
+          id: ANALYST_PRESET_ID,
+          name: ANALYST_PRESET_NAME,
+          description: ANALYST_PRESET_DESCRIPTION,
+          enabled: state.analystPresetEnabled,
+          active: state.analystPresetActive,
+          error: state.analystPresetError,
+          broken: state.analystPresetBroken,
+          /** Свой allowlist пресета: что ему разрешено из смонтированного (не гранты ключа). */
+          toolFilter: describePresetFilter(ANALYST_PRESET_ID),
+        },
+        warnings: [...state.agentPresetWarnings],
+        /** Все пресеты профиля: видимость в селекторе и способ её переключить (строка загрузчика). */
+        roster: await describePresetRoster(),
+        /**
+         * Фильтр MCP-тулзов пресета: откуда список, сколько в нём имён и сколько из них реально
+         * разрешено в текущем реестре. Считается по реестру, а не по нашей вере.
+         */
+        toolFilter: describePresetFilter(),
+        /** Все фильтры профиля: у следующего пресета будет своя строка. */
+        toolFilters: [...presetFilters.values()].map((filter) => filter.describe(managedMcpNames())),
+        /** Ошибки загрузки снимка allowlist'а (пусто — снимок прочитан). */
+        snapshotErrors: [...PRESET_SNAPSHOT_ERRORS],
+        /** Предупреждения о конфиге: ловушки шаблонов видно снаружи, а не только в логе. */
+        configWarnings: presetConfigWarningsOf(),
+        expectedTools: [...PRESET_EXPECTED_TOOLS],
+        missingTools: PRESET_EXPECTED_TOOLS.filter((name) => {
+          try {
+            return !ctx.tools.schemas().some((schema) => schema.name === name)
+          } catch {
+            return true
+          }
+        }),
+      },
       journal: { file: logFile, bytes: journalBytes, lines: journalLines, maxBytes: journalMaxBytes },
       gateway: {
         baseUrl: gatewayBase(),
@@ -4331,6 +4684,8 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
         keyHealthError: state.keyHealthError,
         registryAt: state.registryAt,
         registeredServers: [...state.registry.keys()],
+        // Исключены правилом excludeServers (например workspace): ключ их разрешает, плагин не монтирует.
+        excludedServers: [...state.excludedServers],
         // Объявлено в конфиге плагина, но шлюз этого сервера активному ключу не выдаёт.
         configOnlyServers: configOnlyServers(),
       },
@@ -4381,6 +4736,8 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
           models: gatewayRoute.installed && modelState.known ? modelState.allowed.size : 0,
           // Почему маршрута нет: пусто — всё поднялось; иначе текст причины (его же видно в configErrors).
           error: gatewayRoute.error,
+          // '' | id провайдера: id занят патчем профиля (деградация, не поломка — жёлтая плашка).
+          conflict: gatewayRoute.conflict,
           piAi: gatewayRoute.piAi,
         },
         current: currentSelection(),
@@ -4468,6 +4825,7 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
         api: 'openai-completions',
         models: gatewayRoute.installed && modelState.known ? modelState.allowed.size : 0,
         error: gatewayRoute.error,
+        conflict: gatewayRoute.conflict,
         piAi: gatewayRoute.piAi,
       },
       keyState: modelState.keyState,
@@ -4476,7 +4834,7 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
       modelsDegraded: modelState.degraded,
       currentDefaultModel: currentSelection(),
       // Версии: плагин, проверенные DSH, вердикт по текущей сборке и кеш проверки обновлений.
-      plugin: { version: SELF_VERSION, testedDsh: DSH_TESTED_VERSIONS, testedNote: DSH_TESTED_NOTE },
+      plugin: { version: SELF_VERSION, testedDsh: DSH_TESTED_VERSIONS, testedNote: DSH_TESTED_NOTE, diskVersion: detectDiskSelfVersion(), staleCode: detectDiskSelfVersion() !== null && detectDiskSelfVersion() !== SELF_VERSION },
       dsh: dshCompat,
       update: updatePeek(),
       liveProviders: llm && typeof llm.listProviders === 'function' ? llm.listProviders().map((provider) => provider.id) : [],
@@ -5083,6 +5441,16 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
    * @param {string} method - разрешённый метод.
    * @param {(req: object, res: object) => Promise<void>} handler - обработчик.
    */
+  /** POST-фенс (шов P1-1, конвенция docs/verme-post-fence-convention.md): мутирующий POST
+   *  обязан нести x-verme-fence — кросс-сайтовый браузерный запрос не может поставить
+   *  кастомный заголовок без preflight, который сервер не отвечает. Пентест 2026-11-11
+   *  (непривилегированный пользователь): token-remove/sso-cancel исполнялись без него. */
+  const FENCE_HEADER = 'x-verme-fence'
+  const fenced = (req, res) => {
+    if (req.headers[FENCE_HEADER] !== undefined) return false
+    json(res, 403, { error: 'нужен заголовок ' + FENCE_HEADER + ' (защита от кросс-сайтового POST)' })
+    return true
+  }
   const register = (path, method, handler) => {
     routes.push(ctx.webServer.register({
       kind: 'exact',
@@ -5093,6 +5461,7 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
           res.setHeader('allow', method)
           return json(res, 405, { error: method + ' only' })
         }
+        if (method === 'POST' && fenced(req, res)) return
         try {
           await handler(req, res)
         } catch (error) {
@@ -5101,6 +5470,206 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
         }
       },
     }))
+  }
+
+  /**
+   * Пресет «Ассистент настройки WFM»: сервис пресетов есть не во всяком профиле (например, в headless),
+   * поэтому берём его через ctx.get и работаем без него, а не падаем на inject.
+   */
+  /**
+   * Сервис пресетов ищем лениво: в части профилей он появляется позже нашего слоя, и жёсткий
+   * снимок ссылки навсегда оставил бы переключатель неработающим до перезапуска.
+   */
+  const resolveAgentPresets = () => {
+    try {
+      const service = ctx.get('agentPresets')
+      return service !== undefined && typeof service.register === 'function' ? service : null
+    } catch {
+      return null
+    }
+  }
+  let presetSwitch = null
+  /** @returns {object|null} переключатель пресета (создаётся при первом обращении). */
+  const presetSwitchFor = () => {
+    if (presetSwitch !== null) return presetSwitch
+    const service = resolveAgentPresets()
+    if (service === null) return null
+    presetSwitch = createPresetSwitch(service, (message) => journal('WARN ' + message))
+    return presetSwitch
+  }
+  /**
+   * Привести регистрацию пресета к state.agentPresetEnabled (включение/выключение без рестарта).
+   * Источник правды о видимости пресета — реестр (verify): register() отдаёт disposer даже при
+   * сломанной композиции, и тогда «включено» без сверки было бы ложью в GUI.
+   */
+  const syncAgentPreset = async () => {
+    state.agentPresetError = ''
+    state.agentPresetBroken = ''
+    state.agentPresetWarnings = []
+    const dshVersion = String(dshRuntime.version || '')
+    if (dshVersion !== '' && SNAPSHOT_DSH_VERSION !== dshVersion) {
+      state.agentPresetWarnings.push('композиция снята с DSH ' + SNAPSHOT_DSH_VERSION + ', запущено ' + dshVersion
+        + ': строки пресета могут не совпадать — перегенерируйте снимок portable/gen-preset-snapshot.mjs')
+    }
+    const preset = presetSwitchFor()
+    if (preset === null) {
+      state.agentPresetActive = false
+      if (state.agentPresetEnabled) state.agentPresetError = 'сервис пресетов не смонтирован в этом профиле'
+      return
+    }
+    try {
+      await preset.set(state.agentPresetEnabled)
+    } catch (error) {
+      state.agentPresetActive = false
+      state.agentPresetError = messageOf(error)
+      return
+    }
+    const roster = await preset.verify()
+    state.agentPresetActive = roster.registered
+    state.agentPresetBroken = roster.broken
+    if (roster.broken !== '' && state.agentPresetError === '') {
+      state.agentPresetError = 'композиция пресета не активировалась: ' + roster.broken
+    }
+  }
+
+  let analystSwitch = null
+  /** @returns {object|null} переключатель пресета-аналитика (создаётся при первом обращении). */
+  const analystSwitchFor = () => {
+    if (analystSwitch !== null) return analystSwitch
+    const service = resolveAgentPresets()
+    if (service === null) return null
+    analystSwitch = createPresetSwitch(service, (message) => journal('WARN ' + message), {
+      id: ANALYST_PRESET_ID,
+      definition: analystPresetDefinition,
+    })
+    return analystSwitch
+  }
+  /**
+   * Привести регистрацию пресета «Аналитик Verme» к state.analystPresetEnabled.
+   * Как и у настройщика, источник правды о видимости — реестр (verify): disposer приходит и при
+   * сломанной композиции, и «включено» без сверки было бы ложью в GUI. Ошибка не валит плагин.
+   */
+  const syncAnalystPreset = async () => {
+    state.analystPresetError = ''
+    state.analystPresetBroken = ''
+    const preset = analystSwitchFor()
+    if (preset === null) {
+      state.analystPresetActive = false
+      if (state.analystPresetEnabled) state.analystPresetError = 'сервис пресетов не смонтирован в этом профиле'
+      return
+    }
+    try {
+      await preset.set(state.analystPresetEnabled)
+    } catch (error) {
+      state.analystPresetActive = false
+      state.analystPresetError = messageOf(error)
+      return
+    }
+    const roster = await preset.verify()
+    state.analystPresetActive = roster.registered
+    state.analystPresetBroken = roster.broken
+    if (roster.broken !== '' && state.analystPresetError === '') {
+      state.analystPresetError = 'композиция пресета не активировалась: ' + roster.broken
+    }
+  }
+
+  /**
+   * Загрузчик профиля: через него пресеты-строки включаются и выключаются на ходу.
+   * @returns {object|null} сервис loader (null, если профиль его не даёт).
+   */
+  const presetLoader = () => {
+    try {
+      const loader = ctx.get('loader')
+      return loader !== undefined && typeof loader.entries === 'function' && typeof loader.update === 'function' ? loader : null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Состав селектора пресетов: строки загрузчика (их можно скрыть) + программно зарегистрированные
+   * пресеты (наш). Видимость строки = её опция disabled в загрузчике.
+   * @returns {Promise<object[]>} строки для экрана.
+   */
+  const describePresetRoster = async () => {
+    const loader = presetLoader()
+    const loaderRows = loader === null ? [] : collectPresetRows(loader.entries())
+    const registryRows = []
+    if (presetSwitchFor() !== null) {
+      const service = resolveAgentPresets()
+      if (service !== null && typeof service.list === 'function') {
+        try {
+          for (const row of await service.list()) {
+            if (row !== null && typeof row === 'object' && typeof row.id === 'string') registryRows.push(row)
+          }
+        } catch (error) {
+          journal('WARN пресеты: список реестра недоступен: ' + messageOf(error))
+        }
+      }
+    }
+    const roster = mergeRoster(loaderRows, registryRows)
+    // Видимость — это наше решение (скрыт = состояние в stateFile), а не догадка по строке загрузчика:
+    // итератор отдаёт не те экземпляры записей, что видны через resolve(). Факт снятия с учёта
+    // подтверждает поле registered (его считает ответ реестра).
+    const described = roster.map((row) => (row.presetId === PRESET_ID
+      ? { ...row, visible: state.agentPresetEnabled }
+      : { ...row, visible: !state.hiddenPresets.includes(row.presetId) }))
+    // Свой пресет показываем всегда: без записи в реестре он выключен, но включить его надо из того же экрана.
+    if (!described.some((row) => row.presetId === PRESET_ID)) {
+      described.push({
+        entryId: '', presetId: PRESET_ID, title: PRESET_NAME,
+        visible: state.agentPresetEnabled, registered: false, broken: state.agentPresetError,
+      })
+    }
+    return described
+  }
+
+  /**
+   * Вернуть скрытые пресеты в скрытое состояние после старта профиля.
+   * Композиция монтирует строки пресетов позже плагинов и может пересоздать их, поэтому не «выключаем
+   * один раз», а держим окно дозора: пока реестр показывает скрытый пресет — выключаем его строку снова.
+   */
+
+  /**
+   * Вернуть пресеты, которые плагин скрывал в прежних версиях.
+   *
+   * Раньше тумблер "пресет настройщика" заодно прятал профильные пресеты. Теперь чужой набор не трогаем,
+   * поэтому остатки прошлых решений (state.hiddenPresets) возвращаем один раз на старте и список чистим.
+   * @returns {Promise<void>}
+   */
+  const restoreLegacyHiddenPresets = async () => {
+    const targets = state.hiddenPresets.filter((presetId) => presetId !== PRESET_ID)
+    if (targets.length === 0) return
+    const service = resolveAgentPresets()
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const registered = service === null
+        ? []
+        : await service.list().then((list) => list.map((row) => row.id)).catch(() => [])
+      const left = targets.filter((presetId) => !registered.includes(presetId))
+      // Пресет мог исчезнуть из профиля сам — тогда возвращать нечего, но список всё равно чистим.
+      if (left.length === 0) break
+      const loader = presetLoader()
+      if (loader !== null) {
+        const rows = collectPresetRows(loader.entries())
+        for (const presetId of left) {
+          const row = rows.find((item) => item.presetId === presetId)
+          if (row === undefined) continue
+          try {
+            await loader.update(row.entryId, { disabled: false })
+            journal('пресеты: ' + presetId + ' возвращён после прежнего скрытия')
+          } catch (error) {
+            journal('WARN пресеты: не удалось вернуть ' + presetId + ': ' + messageOf(error))
+          }
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+    state.hiddenPresets = []
+    try {
+      await saveStateDoc()
+    } catch (error) {
+      journal('WARN пресеты: не удалось очистить список скрытых: ' + messageOf(error))
+    }
   }
 
   if (routesEnabled) {
@@ -5126,6 +5695,59 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
       if (prompt.error !== undefined) return json(res, 400, prompt)
       journal('prompts: выдан "' + prompt.id + '" (' + prompt.text.length + ' символов)')
       json(res, 200, prompt)
+    })
+    // Пресет «Ассистент настройки WFM»: включение живёт в stateFile и применяется без рестарта профиля.
+    register(pagePath + '/api/agent-preset', 'POST', async (req, res) => {
+      const body = await readJsonBody(req, res)
+      if (body === null) return
+      if (typeof body.enabled !== 'boolean') return json(res, 400, { error: 'нужно { enabled: true|false }' })
+      // Параллельные POST обязаны выполняться строго по очереди (та же очередь, что у смены токена):
+      // иначе два переключения пишут stateFile вразнобой и откат одного затирает успех другого.
+      const failure = await serialise(async () => {
+        const previous = state.agentPresetEnabled
+        state.agentPresetEnabled = body.enabled
+        try {
+          await saveStateDoc()
+        } catch (error) {
+          state.agentPresetEnabled = previous
+          return 'не удалось сохранить состояние: ' + messageOf(error)
+        }
+        await syncAgentPreset()
+        // Тумблер трогает только наш пресет: профильные (standard/ptc/minimal/cordis) не скрываем и не
+        // показываем — чужой набор остаётся как его оставил человек или сам DSH.
+        journal('agent-preset: ' + (body.enabled ? 'включён' : 'выключен')
+          + (state.agentPresetError === '' ? '' : ' (' + state.agentPresetError + ')'))
+        return ''
+      })
+      if (failure !== '') return json(res, 500, { error: failure })
+      json(res, 200, Object.assign({ ok: state.agentPresetError === '' }, await describeState()))
+    })
+    // Тумблер пресета «Аналитик Verme»: та же очередь, что у настройщика — два параллельных POST
+    // иначе писали бы stateFile вразнобой и откат одного затирал успех другого.
+    register(pagePath + '/api/analyst-preset', 'POST', async (req, res) => {
+      const body = await readJsonBody(req, res)
+      if (body === null) return
+      if (typeof body.enabled !== 'boolean') return json(res, 400, { error: 'нужно { enabled: true|false }' })
+      const failure = await serialise(async () => {
+        const previous = state.analystPresetEnabled
+        state.analystPresetEnabled = body.enabled
+        try {
+          await saveStateDoc()
+        } catch (error) {
+          state.analystPresetEnabled = previous
+          return 'не удалось сохранить состояние: ' + messageOf(error)
+        }
+        await syncAnalystPreset()
+        journal('analyst-preset: ' + (body.enabled ? 'включён' : 'выключен')
+          + (state.analystPresetError === '' ? '' : ' (' + state.analystPresetError + ')'))
+        return ''
+      })
+      if (failure !== '') return json(res, 500, { error: failure })
+      json(res, 200, Object.assign({ ok: state.analystPresetError === '' }, await describeState()))
+    })
+    // Видимость агент-пресетов в селекторе: строки загрузчика можно скрыть/показать без рестарта.
+    register(pagePath + '/api/presets', 'GET', async (req, res) => {
+      json(res, 200, { presets: await describePresetRoster() })
     })
     // Деньги активного ключа для чипа под композером: тот же расчёт, что в /api/state.budget,
     // но отдельным маршрутом — чип живёт в разговоре, вне экрана настроек.
@@ -5228,8 +5850,11 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
     if (agent === undefined) return
     const record = registerAgent(agent, 'agent/created')
     if (record === undefined) return
+    void record
     try {
-      reconcileGates(record)
+      // Полный проход, а не reconcileGates напрямую: restrict() синхронно эмитит tools/change,
+      // и прямой вызов разворачивался во вложенный проход мимо applyGuard (двойной restrict в одном стеке).
+      applyAgentGates()
     } catch (error) {
       log('warn', 'gate on agent/created: ' + messageOf(error))
     }
@@ -5241,6 +5866,20 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
     const record = state.agents.get(agent)
     if (record !== undefined) releaseAgentLayers(record)
     state.agents.delete(agent)
+    state.agentPresetBySession.delete(String((agent.session && agent.session.id) || ''))
+  })
+
+  // Пресет сессии решает, какие MCP-тулзы ей видны. Сессия может сменить пресет, пока пустая
+  // (agent-preset/selected), и тогда запреты пересчитываются сразу — иначе до первого tools/change
+  // агент работал бы с набором прошлого пресета.
+  ctx.on('agent-preset/selected', (sessionId, presetId) => {
+    const id = String(sessionId)
+    state.agentPresetBySession.set(id, String(presetId))
+    try {
+      applyAgentGates()
+    } catch (error) {
+      log('warn', 'gate on agent-preset/selected: ' + messageOf(error))
+    }
   })
 
   // MCP-тулзы появляются асинхронно (сервер может подключиться позже агента) — пересчитываем запреты.
@@ -5305,6 +5944,16 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
     }
     // Состав серверов из прошлого запуска: если токена нет, экран покажет строки с причиной.
     if (Array.isArray(persisted.serverNames)) state.lastServerNames = [...persisted.serverNames]
+    // Пресет: значение из stateFile сильнее конфига — как и активный токен («выключено» переживает рестарт).
+    if (persisted.agentPresetEnabled !== null) state.agentPresetEnabled = persisted.agentPresetEnabled
+    if (persisted.analystPresetEnabled !== null) state.analystPresetEnabled = persisted.analystPresetEnabled
+    if (Array.isArray(persisted.hiddenPresets)) state.hiddenPresets = persisted.hiddenPresets.map((item) => String(item)).filter((item) => item !== '')
+    await syncAgentPreset()
+    // Пресет-аналитик: свой тумблер (по умолчанию включён), чужие пресеты не прячет.
+    // Ошибка регистрации не должна валить старт гейта — она уже записана в состояние.
+    await syncAnalystPreset()
+    // Не блокируем старт: строки пресетов появляются чуть позже и подхватываются опросом внутри.
+    restoreLegacyHiddenPresets().catch((error) => journal('WARN пресеты: старт без возврата скрытых: ' + messageOf(error)))
     if (!persisted.exists) {
       // Первый запуск: подключаемся тем, что дал оператор в конфиге.
       state.activeToken = cfg.activeToken !== '' && hasToken(cfg.activeToken) ? cfg.activeToken : ''
@@ -5498,7 +6147,7 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
     // Сначала снимаем барьер и запреты, чтобы агенты не остались с «висящими» слоями чужого поколения.
     clearRetry()
     state.barrier = false
-    for (const record of state.agents.values()) releaseAgentLayers(record)
+    const recordsToRelease = [...state.agents.values()]
     state.agents.clear()
     const cleanup = (async () => {
       try {
@@ -5509,7 +6158,12 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
       // R2-b: ref'ы возвращаем ПЕРВЫМИ — credential-store на этой фазе уже может быть закрыт,
       // поэтому восстановление идёт через аварийную запись в файл store (writeOwnRef/emergencyCredentialWrite).
       await restoreCredentialSnapshots('dispose')
+      // Слои снимаем ПОСЛЕ unmount: иначе между «запреты сняты» и «тулзы размонтированы» есть окно,
+      // в котором MCP-тулз виден агенту без единого запрета (HMR делает окно шире).
+      for (const record of recordsToRelease) releaseAgentLayers(record)
       for (const serverName of [...state.mounts.keys()]) await unmount(serverName)
+      if (presetSwitch !== null) await presetSwitch.stop()
+      if (analystSwitch !== null) await analystSwitch.stop()
       installDefaultSubstitute(null)
       journal('plugin disposed')
       await journalFlush()

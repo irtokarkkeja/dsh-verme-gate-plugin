@@ -94,6 +94,13 @@ manifest.version = next
 await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n')
 run('node', [join(PLUGIN_DIR, 'scripts', 'build-client.mjs')], PLUGIN_DIR)
 run('node', [join(PLUGIN_DIR, 'scripts', 'sync-prompts.mjs'), '--check'], PLUGIN_DIR)
+// Поведенческие тесты фильтра пресета: до 0.4.1 гейт релиза их не запускал, и фильтр мог быть
+// выключен при зелёном selftest (тот проверяет строки, а не поведение). Теперь релиз без них не идёт.
+run('node', ['--test', 'test/preset-mcp-filter.test.mjs'], PLUGIN_DIR)
+run('node', ['--test', 'test/preset-resolve.test.mjs'], PLUGIN_DIR)
+// Проводка гейта: без этого набора мутации «убрать resource-deny / fail-closed / confident» проходят.
+run('node', ['--test', 'test/gate-preset-wiring.test.mjs'], PLUGIN_DIR)
+run('node', ['scripts/check-installers.mjs'], PLUGIN_DIR)
 const selftest = run('node', [join(PLUGIN_DIR, 'selftest.mjs')], PLUGIN_DIR)
 if (!selftest.includes('selftest: PASS')) throw new Error('selftest не прошёл:\n' + selftest.split('\n').slice(-8).join('\n'))
 process.stdout.write('selftest: PASS\n')
