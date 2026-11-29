@@ -48,6 +48,7 @@ function fixture(t) {
   writeFileSync(join(updater, 'index.js'), 'export const version = "' + UPDATER_VERSION + '";\n');
   writeFileSync(join(portable, 'install.sh'), '#!/bin/sh\necho fixture\n');
   writeFileSync(join(portable, 'install.ps1'), 'Write-Output "fixture"\n');
+  writeFileSync(join(portable, 'support.ps1'), 'Write-Output "fixture support"\n');
   writeFileSync(join(portable, 'manifest.txt'), manifestTemplate);
   writeFileSync(join(portable, 'ПРОЧТИ-МЕНЯ.txt'), 'fixture\n');
   const env = { ...process.env, HOME: join(root, 'home'), PATH: bin + ':' + process.env.PATH, FIXTURE: root };
@@ -168,6 +169,7 @@ function installOldRelease(f) {
     .replace(/^updater.sha256=.*$/m, 'updater.sha256=' + sha(updaterData)));
   writeFileSync(join(f.live, 'install.sh'), '#!/bin/sh\necho old\n');
   writeFileSync(join(f.live, 'install.ps1'), 'Write-Output old\n');
+  writeFileSync(join(f.live, 'support.ps1'), 'Write-Output old support\n');
   writeFileSync(join(f.live, 'ПРОЧТИ-МЕНЯ.txt'), 'old readme\n');
   const names = readdirSync(f.live);
   writeFileSync(join(f.live, 'SHA256SUMS'), names.map(name => sha(readFileSync(join(f.live, name))) + '  ' + name + '\n').join(''));
@@ -177,7 +179,8 @@ function assertReleaseUsable(f) {
   successful(run('sha256sum', ['-c', 'SHA256SUMS'], { cwd: f.live }));
   const manifest = Object.fromEntries(readFileSync(join(f.live, 'manifest.txt'), 'utf8').trim().split('\n').map(line => line.split('=')));
   const checked = readFileSync(join(f.live, 'SHA256SUMS'), 'utf8').trim().split('\n').map(line => line.slice(66));
-  for (const name of [manifest['plugin.file'], manifest['updater.file'], 'manifest.txt', 'install.sh', 'install.ps1']) assert.ok(checked.includes(name), 'public checksum missing: ' + name);
+  for (const name of [manifest['plugin.file'], manifest['updater.file'], 'manifest.txt', 'install.sh', 'install.ps1',
+    'support.ps1']) assert.ok(checked.includes(name), 'public checksum missing: ' + name);
   if (existsSync(join(f.live, 'ПРОЧТИ-МЕНЯ.txt'))) assert.ok(checked.includes('ПРОЧТИ-МЕНЯ.txt'));
   for (const [prefix, packageName] of [['plugin', 'verme-gate'], ['updater', 'verme-updater']]) {
     const archive = join(f.live, manifest[prefix + '.file']);
@@ -446,7 +449,7 @@ test('publish retains complete recovery snapshots on every compensation error', 
           assert.equal(retained.length, 1);
           assert.ok(existsSync(join(f.live, '.publish-lock')));
           const backup = join(f.live, retained[0], 'previous');
-          const support = ['install.sh', 'install.ps1', 'SHA256SUMS', 'ПРОЧТИ-МЕНЯ.txt'];
+          const support = ['install.sh', 'install.ps1', 'support.ps1', 'SHA256SUMS', 'ПРОЧТИ-МЕНЯ.txt'];
           assert.deepEqual(snapshot(backup), Object.fromEntries(Object.entries(prior).filter(([name]) => support.includes(name))));
           if (state !== 'fresh') {
             assert.equal(sha(readFileSync(join(f.live, 'verme-gate-1.2.2.tar.gz'))), prior['verme-gate-1.2.2.tar.gz']);

@@ -1020,34 +1020,39 @@ dsh plugin --profile web add https://ai-labs.verme.ru/dsh-verme-gate/dsh/verme-g
 
 ```bash
 cd plugins/dsh-mcp-access/portable && ./build-kit.sh     # -> ../dist/kit/
-# verme-gate-<версия>.tar.gz · install.sh · install.ps1 · manifest.txt · SHA256SUMS · ПРОЧТИ-МЕНЯ.txt
+# verme-gate-<версия>.tar.gz · verme-updater-<версия>.tar.gz · install.sh · install.ps1 · support.ps1
+# · manifest.txt · SHA256SUMS · ПРОЧТИ-МЕНЯ.txt
 ```
 
 Внутри установщиков база раздачи — `https://ai-labs.verme.ru/dsh-verme-gate/dsh` (переопределяется
 `--base=` / `$env:VERME_GATE_BASE` у `install.sh`, `-Base` / `$env:VERME_GATE_BASE` у `install.ps1`).
 Раздача кладётся на шлюз SSO: маршрут `/dsh/<файл>` отдаёт файлы из каталога `DSH_GATE_STATIC_DIR`
-(allowlist имён: `install.sh`, `install.ps1`, `manifest.txt`, `SHA256SUMS`, `ПРОЧТИ-МЕНЯ.txt`,
-`verme-gate-<версия>.tar.gz` — список в `deploy/stack/dsh-verme-gate/gate.py`, добавление файла
-требует выкатки шлюза).
+(allowlist имён: `install.sh`, `install.ps1`, `support.ps1`, `manifest.txt`, `SHA256SUMS`,
+`ПРОЧТИ-МЕНЯ.txt`, `verme-gate-<версия>.tar.gz`, `verme-updater-<версия>.tar.gz` — список в
+`deploy/stack/dsh-verme-gate/gate.py`, добавление файла требует выкатки шлюза).
 
-**Публикация кита (сделано 2026-10-30, D5 закрыт).** На RU VM один раз заведён каталог раздачи и
-переменная в env шлюза, дальше обновление = скопировать 6 файлов:
+**Публикация кита (сделано 2026-10-30, D5 закрыт; с 2026-11-29 — одним скриптом).** На RU VM один раз
+заведён каталог раздачи и переменная в env шлюза; дальше обновление = `./publish-kit.sh`. Скрипт
+пересобирает кит, проверяет байты (архивы, суммы, манифест), заливает во временный каталог на VM и
+под `sudo` атомарно подменяет поддерживающие файлы (манифест — последним, поэтому недописанная
+публикация не видна установщикам), а в конце сверяет скачанное с локальным:
 
 ```bash
-# разово (уже сделано): каталог + DSH_GATE_STATIC_DIR в /etc/dsh-verme-gate/gate.env + рестарт службы
-scp -P 222 dist/kit/{install.sh,install.ps1,manifest.txt,SHA256SUMS,verme-gate-*.tar.gz,ПРОЧТИ-МЕНЯ.txt} wfm@178.236.23.247:/tmp/
-ssh -p 222 wfm@178.236.23.247 "sudo cp -f /tmp/{install.sh,install.ps1,manifest.txt,SHA256SUMS,verme-gate-*.tar.gz,ПРОЧТИ-МЕНЯ.txt} \
-  /var/lib/dsh-verme-gate/static/ && sudo sh -c 'chown dsh-gate:dsh-gate /var/lib/dsh-verme-gate/static/*'"
-curl -s -o /dev/null -w '%{http_code}\n' https://ai-labs.verme.ru/dsh-verme-gate/dsh/manifest.txt   # 200
+cd plugins/dsh-mcp-access/portable && ./publish-kit.sh          # сборка + публикация + проверка
+./publish-kit.sh --no-build                                      # перепроверить уже собранный кит
 ```
 
-Если меняется **состав** раздачи (как 2026-10-31 с `manifest.txt`), сначала выкатывается шлюз:
-`scp -r deploy/stack/dsh-verme-gate wfm@…:/tmp/vg-gate-src` → `sudo bash /tmp/vg-gate-src/scripts/deploy-gate.sh`
-(идемпотентно, при провале сам откатывается, смоук внутри).
+Порядок важен только при смене **состава** раздачи (как 2026-11-29 с `support.ps1`): сначала
+выкатывается шлюз с расширенным allowlist, потом кит — иначе новые файлы отдают 404, а `SHA256SUMS`
+уже на них ссылается. Выкатка шлюза идемпотентна и сама откатывается при провале:
+`tar czf - deploy/stack/dsh-verme-gate | ssh … 'tar xzf - -C /tmp/gate-deploy' → sudo bash /tmp/gate-deploy/scripts/deploy-gate.sh`.
 
 Проверено 2026-10-31: все шесть адресов отдают 200, сумма опубликованного архива совпадает с
 `plugin.sha256` из манифеста, `curl … | bash -s -- --root=…` ставит с нуля за 44 с и подтверждает
-активацию (`phase=ready`); журнал прогонов — «Двенадцатый проход».
+активацию (`phase=ready`); журнал прогонов — «Двенадцатый проход». Повторно 2026-11-29: восемь
+адресов (включая `support.ps1` и архив апдейтера) отдают байт-в-байт то же, что локальный кит;
+чистая проверка «скачать только с публичного URL → `sha256sum -c SHA256SUMS` → `install.sh --check`
+→ `--dry-run`» проходит и планирует установку 0.5.11.
 
 Ограничения, которые надо помнить:
 
