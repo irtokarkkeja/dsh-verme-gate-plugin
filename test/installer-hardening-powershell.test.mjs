@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, existsSync, statSync, lstatSync, readlinkSync, chmodSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, symlinkSync, existsSync, statSync, lstatSync, readlinkSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync, spawn } from 'node:child_process'
@@ -314,7 +314,10 @@ psTest('real npm offline cache miss makes zero HTTP requests',async()=>{
   const n=join(dir,'node');mkdirSync(join(n,'node_modules'),{recursive:true});symlinkSync(process.execPath,join(n,'node.exe'));symlinkSync(npm,join(n,'node_modules/npm'))
   const script=join(dir,'offline.ps1'),log=join(dir,'npm.log');const extract='$t=$null;$e=$null;$a=[System.Management.Automation.Language.Parser]::ParseFile('+q(source)+',[ref]$t,[ref]$e);$a.EndBlock.Statements|Where-Object{$_ -is [System.Management.Automation.Language.FunctionDefinitionAst]}|ForEach-Object{Invoke-Expression $_.Extent.Text};'
   writeFileSync(script,'$ErrorActionPreference="Stop";'+extract+'$Offline=$true;$env:npm_config_cache='+q(join(dir,'cache'))+';$r=Invoke-NpmOnce '+q(n)+' '+q(join(dir,'prefix'))+' "not-in-cache-fixture@1.0.0" '+q(log)+';if($r.Ok){throw "unexpected success"}')
-  const r=await spawnResult(pwsh,['-NoProfile','-File',script],{HOME:dir,USERPROFILE:dir,npm_config_registry:'http://127.0.0.1:'+server.address().port,npm_config_userconfig:join(dir,'empty-npmrc'),npm_config_globalconfig:join(dir,'empty-global-npmrc')}).result;ok(r);assert.deepEqual(requests,[],readFileSync(log+'.err','utf8'));assert.match(readFileSync(log+'.err','utf8'),/ENOTCACHED|cache/i)
+  const r=await spawnResult(pwsh,['-NoProfile','-File',script],{HOME:dir,USERPROFILE:dir,npm_config_registry:'http://127.0.0.1:'+server.address().port,npm_config_userconfig:join(dir,'empty-npmrc'),npm_config_globalconfig:join(dir,'empty-global-npmrc')}).result;ok(r);assert.deepEqual(requests,[],r.stdout+r.stderr)
+  // Каждая попытка npm теперь пишет свою пару логов: читаем ту, о которой сообщил установщик.
+  const errs=readdirSync(dir).filter(name=>/\.log\.err$/.test(name));assert.equal(errs.length,1,errs.join(','))
+  const errText=readFileSync(join(dir,errs[0]),'utf8');assert.match(errText,/ENOTCACHED|cache/i)
  }finally{await new Promise(r=>server.close(r));rmSync(dir,{recursive:true,force:true})}
 })
 

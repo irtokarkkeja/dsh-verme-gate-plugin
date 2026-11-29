@@ -285,7 +285,12 @@ async function hostImport(spec) {
   return import(pathToFileURL(entry).href)
 }
 
-/** Диапазон DSH, на котором плагин проверен: ровно линия 0.2.1 (не 0.2.2-alpha — там не проверяли). */
+/**
+ * Диапазон DSH, в котором плагину разрешено грузиться: линия 0.2.1 и 0.2.2 (prerelease-кортеж
+ * объявлен явно, иначе semver-гейт отсекает пререлизы). Значение не менялось при прогоне на
+ * 0.2.2-rc.5: эта версия попадает в объявленный кортеж 0.2.2, а расширять диапазон дальше
+ * проверенного списка незачем — такие версии и так дают предупреждение, а не ошибку.
+ */
 const DSH_TESTED_RANGE = '^0.2.1-rc.2 || ^0.2.2-alpha.2'
 /** Версия и каталог работающей DSH: нужны для честного вердикта совместимости и ошибок импорта. */
 const dshRuntime = detectDshRuntime()
@@ -294,9 +299,9 @@ const dshRuntime = detectDshRuntime()
  * Это не то же, что объявленный диапазон: диапазон решает, что грузить, а список говорит,
  * что проверено руками.
  */
-const DSH_TESTED_VERSIONS = ['0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.2-alpha.2']
+const DSH_TESTED_VERSIONS = ['0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.2-alpha.2', '0.2.2-rc.5']
 /** Что именно проверено на этих версиях: не все прогоны одинаковой глубины. */
-const DSH_TESTED_NOTE = '0.2.1-rc.2 — боевой (прод и лаба); остальные — старт, /api/state и маршрут моделей'
+const DSH_TESTED_NOTE = '0.2.1-rc.2 — боевой (прод и лаба); 0.2.2-rc.5 — старт, /api/state, /api/diag, регистрация адаптера моделей; остальные — старт, /api/state и маршрут моделей'
 /** Репозиторий публикации: из него берём теги для «доступна новая версия». */
 const DEFAULT_UPDATE_REPO = 'irtokarkkeja/dsh-verme-gate-plugin'
 /** Версия плагина: и в /api/state, и в сравнении с тегами публикации. */
@@ -5982,6 +5987,7 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
     }
     await applyActiveToken('startup')
     startModelRefresh()
+    announceCatalogToLateClients()
     startServerRefresh()
     journal('ready token=' + state.activeToken + ' phase=' + state.phase)
     log('info', 'ready: token=' + state.activeToken
@@ -6032,22 +6038,28 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
       return
     }
     const period = Math.max(30000, every)
+    // Пока каталог неизвестен, полный период ждать нельзя: этот тик — единственный путь выставить
+    // known=true без действий человека, а discovery на холодном старте падает штатно (VPN/шлюз ещё
+    // не поднялись). Раньше сторож пропускал тик именно в этом состоянии, и каталог не появлялся
+    // никогда: селектор моделей оставался пустым до ручного «Обновить» или до чужого события хоста.
+    const coldPeriod = Math.min(period, 15000)
     let timer = null
     let stopped = false
-    const schedule = () => {
+    const schedule = (delay) => {
       if (stopped) return
+      const wait = delay !== undefined ? delay : (modelState.known ? period : coldPeriod)
       timer = setTimeout(async () => {
-        if (!modelState.known || state.applyPending > 0) {
+        if (state.applyPending > 0 || state.activeToken === '') {
           schedule()
           return
         }
         try {
-          await refreshModelCatalog('auto-refresh')
+          await refreshModelCatalog(modelState.known ? 'auto-refresh' : 'auto-bootstrap')
         } catch (error) {
           journal('ERROR models: auto-refresh: ' + messageOf(error))
         }
         schedule()
-      }, period)
+      }, wait)
     }
     schedule()
     ctx.effect(() => () => {
@@ -6055,6 +6067,29 @@ const sanitizeUpstream = (text) => String(text === undefined || text === null ? 
       if (timer !== null) clearTimeout(timer)
     }, 'verme-gate.modelRefresh')
     journal('models: auto-refresh every ' + Math.round(period / 1000) + 's (light path: каталог без MCP-применения)')
+  }
+
+  /**
+   * Догоняющее объявление каталога после старта. Клиент DSH кеширует каталог моделей и перечитывает
+   * его только по событиям хоста; единственный наш emit в конце стартового применения может не
+   * дойти — браузер подключается позже или подписывается уже после кадра. Повторный emit ничего не
+   * стоит (сети нет, каталог читается маршрутом на каждый вызов) и заставляет селектор перечитать
+   * каталог, не требуя от человека заходить в настройки.
+   */
+  const announceCatalogToLateClients = () => {
+    const delays = [1500, 5000, 15000]
+    journal('models: catalog announced to late clients at +' + delays.map((delay) => Math.round(delay / 1000)).join('s/+') + 's')
+    const timers = delays.map((delay) => setTimeout(() => {
+      if (state.applyPending > 0) return
+      try {
+        ctx.emit('llm/adapters-updated')
+      } catch (error) {
+        log('warn', 'emit llm/adapters-updated (late client): ' + messageOf(error))
+      }
+    }, delay))
+    ctx.effect(() => () => {
+      for (const timer of timers) clearTimeout(timer)
+    }, 'verme-gate.catalogAnnounce')
   }
 
   /**

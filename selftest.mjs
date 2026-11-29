@@ -427,8 +427,8 @@ check('совместимость видна снаружи: /api/state.dsh и c
 check('диапазон проверки в коде совпадает с объявленным engines.dsh (одна правда, не две)',
   source.includes("const DSH_TESTED_RANGE = '" + manifest.engines.dsh + "'")
   && source.includes('checkDshCompat(dshRuntime.version, DSH_TESTED_RANGE)'))
-check('матрица прогонов: 4 версии DSH объявлены проверенными, глубина — в заметке',
-  source.includes("const DSH_TESTED_VERSIONS = ['0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.2-alpha.2']")
+check('матрица прогонов: 5 версий DSH объявлены проверенными, глубина — в заметке',
+  source.includes("const DSH_TESTED_VERSIONS = ['0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.2-alpha.2', '0.2.2-rc.5']")
   && source.includes('const DSH_TESTED_NOTE = ')
   && source.includes('DSH_TESTED_VERSIONS.includes(dshCompat.version)'))
 check('релиз одной командой: scripts/release.mjs есть и знает про зеркало и тег',
