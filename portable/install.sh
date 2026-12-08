@@ -13,7 +13,10 @@
 # sha256), ставит плагин штатной командой dsh plugin add <архив> в дом DSH внутри ROOT, проверяет
 # активацию живым запуском и кладёт лаунчер. Системные node/npm/pnpm и чужой ~/.dsh не трогаются.
 # Повторный запуск проверяет опубликованный релиз и обновляет плагин без дополнительных флагов.
-grep -q "$(printf '\r')" "$0" 2>/dev/null && { echo "ошибка: файл сохранён с CRLF; исправьте: sed -i 's/\r$//' install.sh" >&2; exit 2; }
+if [ -f "$0" ] && grep -q "$(printf '\r')" "$0" 2>/dev/null; then
+    printf '%s\n' "ошибка: файл сохранён с CRLF; исправьте: tr -d '\r' < install.sh > install.sh.new && mv install.sh.new install.sh" >&2
+    exit 2
+fi
 
 # нужен bash: под sh (dash) скрипт не работает. При запуске файлом перезапускаемся под bash.
 if [ -z "${BASH_VERSION:-}" ]; then
@@ -138,7 +141,7 @@ preflight() {
     local bad=0 risky=0 plat probe avail_mb fstype remote_hdr skew
     local kdir mtmp mfile
     kdir=""; [ -f "$0" ] && kdir="$(cd "$(dirname "$0")" && pwd)"
-    mtmp="$(mktemp -d)" || die "не могу создать private preflight temp"
+    mtmp="$(mktemp -d "${TMPDIR:-/tmp}/verme-gate-preflight.XXXXXX")" || die "не могу создать private preflight temp"
     mfile="$mtmp/manifest.txt"
     if [ -n "$kdir" ] && [ -f "$kdir/manifest.txt" ]; then mfile="$kdir/manifest.txt"
     elif [ -f "$ROOT/manifest.txt" ]; then mfile="$ROOT/manifest.txt"
@@ -158,7 +161,9 @@ preflight() {
     # preflight обещал macOS «поддерживается», а установка падала на «в манифесте нет node».
     if [ -z "$plat" ]; then
         warn "платформа $(uname -s 2>/dev/null)/$(uname -m 2>/dev/null) не поддерживается"; bad=$((bad+1))
-    elif [ -z "$mfile" ] || [ -z "$(cm "node.$plat.url")" ]; then
+    elif [ -z "$mfile" ]; then
+        warn "манифест не получен ($BASE/manifest.txt): пины и платформу проверить нельзя"; bad=$((bad+1))
+    elif [ -z "$(cm "node.$plat.url")" ]; then
         warn "платформа $plat: в манифесте этой сборки кита нет пакета node для неё"; bad=$((bad+1))
     else
         note "платформа: $plat — поддерживается"
@@ -181,8 +186,13 @@ preflight() {
     remote_hdr="$(curl -fsSI --noproxy '*' --connect-timeout 8 --max-time 12 "$BASE/manifest.txt" 2>/dev/null | sed -n 's/^[Dd]ate: //p' | head -1 | tr -d '\r')"
     if [ -n "${remote_hdr:-}" ]; then
         local rtime
-        rtime="$(printf %s "$remote_hdr" | date -u -d - +%s 2>/dev/null || true)"
-        if [ -n "${rtime:-}" ]; then
+        # date -d reads its OPERAND, never stdin: the old "printf | date -d -" made the skew
+        # seconds-since-midnight-UTC. Parse the header directly; macOS has no -d, only -j -f.
+        rtime="$(date -u -d "$remote_hdr" +%s 2>/dev/null \
+            || date -j -f '%a, %d %b %Y %H:%M:%S GMT' "$remote_hdr" +%s 2>/dev/null || true)"
+        if [ -z "${rtime:-}" ]; then
+            warn "часы: не удалось разобрать Date от шлюза — проверка пропущена"
+        else
             skew=$(( $(date -u +%s) - rtime )); [ "$skew" -lt 0 ] && skew=$(( -skew ))
             if [ "$skew" -le 300 ]; then note "часы: расхождение со шлюзом ${skew} с — норма"; else warn "часы расходятся со шлюзом на ${skew} с: TLS будет ругаться"; bad=$((bad+1)); fi
         fi
@@ -207,7 +217,11 @@ preflight() {
     # 6. зеркало node и npm-реестр: без них установка встанет
     local mirror
     mirror="$(cm "node.$plat.mirror" || true)"
-    if [ -n "${mirror:-}" ] && curl -fsS --noproxy '*' --connect-timeout 8 --max-time 20 -o /dev/null -r 0-1024 "$mirror" 2>/dev/null; then
+    if [ -z "$mirror" ]; then
+        if [ -z "$mfile" ]; then note "зеркало node: не проверяю — манифеста нет"
+        else note "зеркало node: не задано в манифесте (загрузка пойдёт напрямую)"
+        fi
+    elif curl -fsS --noproxy '*' --connect-timeout 8 --max-time 20 -o /dev/null -r 0-1024 "$mirror" 2>/dev/null; then
         note "зеркало node: доступно"
     else
         warn "зеркало node недоступно — загрузка пойдёт с nodejs.org (может быть закрыт)"; risky=$((risky+1))
@@ -268,9 +282,13 @@ preflight() {
 
     # 10. пины манифеста: если ключей нет, дальше идти незачем
     local k
-    for k in plugin.version plugin.sha256 node.version pnpm.version dsh.version; do
-        if [ -n "$(cm "$k" || true)" ]; then note "пин $k: есть"; else warn "в манифесте нет $k"; bad=$((bad+1)); fi
-    done
+    if [ -z "$mfile" ]; then
+        note "пины: не проверяю — манифест не получен"
+    else
+        for k in plugin.version plugin.sha256 node.version pnpm.version dsh.version; do
+            if [ -n "$(cm "$k" || true)" ]; then note "пин $k: есть"; else warn "в манифесте нет $k"; bad=$((bad+1)); fi
+        done
+    fi
 
     say ""
     if [ "$bad" -gt 0 ]; then
@@ -279,7 +297,7 @@ preflight() {
         return 1
     fi
     if [ "$risky" -gt 0 ]; then note "итог: можно ставить, но есть $risky предупреждений"; else note "итог: всё в порядке"; fi
-    [ -n "$mfile" ] && rm -rf "$mtmp" 2>/dev/null || true
+    rm -rf "$mtmp" 2>/dev/null || true
     return 0
 }
 
@@ -304,12 +322,15 @@ assert_no_links() {
 }
 validate_manifest() {
     # Validation cannot depend on Node: the private runtime may not exist yet.
-    LC_ALL=C awk -v platform="$PLAT" '
+    local out rc=0
+    out="$(LC_ALL=C awk -v platform="$PLAT" '
       function bad(s) { print "invalid manifest: " s > "/dev/stderr"; failed=1 }
       function need(k) { if (!(k in v) || v[k]=="") bad("missing " k) }
       function semver(s) { return s ~ /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$/ }
       function sha(s) { return length(s)==64 && s !~ /[^0-9a-fA-F]/ }
-      function url(s, n,a) { n=split(s,a,"/"); return s ~ /^https?:\/\/[^/]+\// && a[n] ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ && a[n] !~ /\.\./ }
+      # No slash inside a bracket class: awk implementations that end a regex literal at the first
+      # slash (macOS BWK awk, busybox awk) would truncate the class and fail to compile it.
+      function url(s, n,a) { n=split(s,a,"/"); return n>=4 && a[1] ~ /^https?:$/ && a[3] ~ /^[A-Za-z0-9.:-]+$/ && s !~ /\.\.\// }
       /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
       {
         pos=index($0,"="); if (!pos) { bad("expected key=value"); next }
@@ -336,7 +357,15 @@ validate_manifest() {
           if (k ~ /^node\..*\.kind$/ && v[k]!="tar.xz" && v[k]!="tar.gz" && v[k]!="zip") bad(k)
         }
         exit failed ? 1 : 0
-      }' "$1"
+      }' "$1" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ]; then return 0; fi
+    printf '%s\n' "$out" >&2
+    # A non-zero exit without a verdict means awk itself failed (e.g. a regex it cannot compile):
+    # reporting that as "invalid manifest" sends the user hunting the wrong thing.
+    case "$out" in
+        *"invalid manifest: "*) return 1 ;;
+    esac
+    die "не могу проверить манифест: awk завершился с кодом $rc (неподдерживаемый awk?)"
 }
 acquire_lock() {
     local path="$1" owner current prior_root stale="$1.stale.$$"
@@ -454,11 +483,11 @@ case "$ROOT" in /*) ;; *) ROOT="$PWD/$ROOT" ;; esac
 ROOT="$(printf %s "$ROOT" | sed 's:/*$::')"
 case "$ROOT" in *$'\n'*|*$'\r'*) die "invalid root path" ;; esac
 [ -n "$ROOT" ] || die "пустой --root"
+case "$ROOT" in /|"$HOME") die "опасный root: $ROOT" ;; esac
+[ ! -L "$ROOT" ] || die "root не должен быть symlink"
 if [ "$CHECK" = "1" ]; then preflight; exit $?; fi
 
 [[ "$PROFILE_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || die "небезопасное имя профиля"
-case "$ROOT" in /|"$HOME") die "опасный root: $ROOT" ;; esac
-[ ! -L "$ROOT" ] || die "root не должен быть symlink"
 umask 077
 mkdir -p "$ROOT" 2>/dev/null || die "не могу создать каталог установки: $ROOT"
 ROOT="$(cd "$ROOT" && pwd -P)" || die "не могу войти в $ROOT"
@@ -527,10 +556,19 @@ free_node() {
 }
 
 sha256_of() {
-    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d" " -f1
-    elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d" " -f1
-    else "$(free_node)" -e 'const c=require("crypto"),fs=require("fs");const h=c.createHash("sha256");h.update(fs.readFileSync(process.argv[1]));process.stdout.write(h.digest("hex"))' "$1"
+    # Prints the digest or fails: an empty string must never reach a comparison.
+    local out=""
+    if command -v sha256sum >/dev/null 2>&1; then out="$(sha256sum "$1" 2>/dev/null || true)"
+    elif command -v shasum >/dev/null 2>&1; then out="$(shasum -a 256 "$1" 2>/dev/null || true)"
+    elif free_node >/dev/null 2>&1; then
+        out="$("$(free_node)" -e 'const c=require("crypto"),fs=require("fs");const h=c.createHash("sha256");h.update(fs.readFileSync(process.argv[1]));process.stdout.write(h.digest("hex"))' "$1" 2>/dev/null || true)"
     fi
+    out="${out%%[[:space:]]*}"
+    case "$out" in
+        *[!0-9A-Fa-f]*|"") return 1 ;;
+    esac
+    [ "${#out}" -eq 64 ] || return 1
+    printf '%s\n' "$out"
 }
 
 download() {
@@ -567,9 +605,16 @@ verify_sha() {
     local f="$1" want="$2" what="$3" got
     [[ "$want" =~ ^[0-9a-fA-F]{64}$ ]] || die "для $what нет корректной SHA256"
     [ -f "$f" ] || die "для $what нет файла: $f"
-    got="$(sha256_of "$f")"
+    got="$(sha256_of "$f")" || die "$what: не могу посчитать SHA256 для $f (нет sha256sum/shasum/node?)"
     want="$(printf %s "$want" | tr A-F a-f)"
-    [ "$got" = "$want" ] || die "$what: контрольная сумма не совпала (ожидалось ${want:0:16}…, получено ${got:0:16}…)"
+    if [ "$got" != "$want" ]; then
+        case "$f" in
+            "$CACHE"/*)
+                rm -f "$f"
+                die "$what: контрольная сумма не совпала (ожидалось ${want:0:16}…, получено ${got:0:16}…); повреждённый файл удалён из кэша — повторите запуск" ;;
+            *) die "$what: контрольная сумма не совпала (ожидалось ${want:0:16}…, получено ${got:0:16}…)" ;;
+        esac
+    fi
     note "$what: сумма совпала"
 }
 
@@ -661,7 +706,9 @@ start_owned() {
         done
         rm -f "$gate/go"; rmdir "$gate"
         "$@"
-    ) >> "$out" 2>&1 &
+    # stdin must not be inherited: under "curl ... | bash" a child that reads fd 0 eats the rest of
+    # the script, and bash resumes at the wrong offset (silently, exit 0).
+    ) >> "$out" 2>&1 < /dev/null &
     OWNED_PID=$!
     owned_register "$OWNED_PID"
     : > "$gate/go"
@@ -927,7 +974,9 @@ STABLE_TARBALL="$REL_DIR/$PLUGIN_FILE"
 assert_managed_path "$STABLE_TARBALL"
 # A replacement is verified in private staging; neither dry-run nor a bad candidate
 # may delete a previously cached release.
-if [ -f "$STABLE_TARBALL" ] && [ "$(sha256_of "$STABLE_TARBALL")" = "$(printf %s "$PLUGIN_SHA" | tr A-F a-f)" ]; then
+cached_sha=""
+[ -f "$STABLE_TARBALL" ] && cached_sha="$(sha256_of "$STABLE_TARBALL" || true)"
+if [ -n "$cached_sha" ] && [ "$cached_sha" = "$(printf %s "$PLUGIN_SHA" | tr A-F a-f)" ]; then
     verify_sha "$STABLE_TARBALL" "$PLUGIN_SHA" "плагин $PLUGIN_VER"
 else
     candidate="$WORK/$PLUGIN_FILE"

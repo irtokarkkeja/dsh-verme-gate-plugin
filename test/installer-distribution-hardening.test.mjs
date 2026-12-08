@@ -49,6 +49,7 @@ function fixture(t) {
   writeFileSync(join(portable, 'install.sh'), '#!/bin/sh\necho fixture\n');
   writeFileSync(join(portable, 'install.ps1'), 'Write-Output "fixture"\n');
   writeFileSync(join(portable, 'support.ps1'), 'Write-Output "fixture support"\n');
+  writeFileSync(join(portable, 'install.html'), '<!doctype html><p>Fixture guide</p>\n');
   writeFileSync(join(portable, 'manifest.txt'), manifestTemplate);
   writeFileSync(join(portable, 'ПРОЧТИ-МЕНЯ.txt'), 'fixture\n');
   const env = { ...process.env, HOME: join(root, 'home'), PATH: bin + ':' + process.env.PATH, FIXTURE: root };
@@ -170,6 +171,7 @@ function installOldRelease(f) {
   writeFileSync(join(f.live, 'install.sh'), '#!/bin/sh\necho old\n');
   writeFileSync(join(f.live, 'install.ps1'), 'Write-Output old\n');
   writeFileSync(join(f.live, 'support.ps1'), 'Write-Output old support\n');
+  writeFileSync(join(f.live, 'install.html'), '<!doctype html><p>Old fixture guide</p>\n');
   writeFileSync(join(f.live, 'ПРОЧТИ-МЕНЯ.txt'), 'old readme\n');
   const names = readdirSync(f.live);
   writeFileSync(join(f.live, 'SHA256SUMS'), names.map(name => sha(readFileSync(join(f.live, name))) + '  ' + name + '\n').join(''));
@@ -181,6 +183,7 @@ function assertReleaseUsable(f) {
   const checked = readFileSync(join(f.live, 'SHA256SUMS'), 'utf8').trim().split('\n').map(line => line.slice(66));
   for (const name of [manifest['plugin.file'], manifest['updater.file'], 'manifest.txt', 'install.sh', 'install.ps1',
     'support.ps1']) assert.ok(checked.includes(name), 'public checksum missing: ' + name);
+  if (existsSync(join(f.live, 'install.html'))) assert.ok(checked.includes('install.html'));
   if (existsSync(join(f.live, 'ПРОЧТИ-МЕНЯ.txt'))) assert.ok(checked.includes('ПРОЧТИ-МЕНЯ.txt'));
   for (const [prefix, packageName] of [['plugin', 'verme-gate'], ['updater', 'verme-updater']]) {
     const archive = join(f.live, manifest[prefix + '.file']);
@@ -333,6 +336,41 @@ test('build writes a self-consistent kit without changing the source manifest', 
   successful(run('sha256sum', ['-c', 'SHA256SUMS'], { cwd: f.kit }));
 });
 
+test('build copies the guide byte-for-byte and includes it in SHA256SUMS', t => {
+  const f = fixture(t);
+  successful(f.build());
+  const source = readFileSync(join(f.portable, 'install.html'));
+  assert.deepEqual(readFileSync(join(f.kit, 'install.html')), source);
+  assert.ok(readFileSync(join(f.kit, 'SHA256SUMS'), 'utf8').split('\n').includes(sha(source) + '  install.html'));
+});
+
+test('build rejects a missing or empty guide without replacing the prior kit', t => {
+  const f = fixture(t); successful(f.build());
+  const previous = snapshot(f.kit);
+  const page = join(f.portable, 'install.html');
+  for (const invalidate of [() => rmSync(page), () => writeFileSync(page, '')]) {
+    invalidate();
+    const result = f.build(); rejected(result);
+    assert.match(result.stderr, /install\.html/);
+    assert.deepEqual(snapshot(f.kit), previous);
+    assertNoBuildTemps(f);
+  }
+});
+
+test('publish rejects a stale guide or missing guide checksum before transport', t => {
+  const f = fixture(t); successful(f.build()); installBoundaries(f);
+  const sums = join(f.kit, 'SHA256SUMS');
+  const original = readFileSync(sums, 'utf8');
+  writeFileSync(sums, original.split('\n').filter(line => !line.endsWith('  install.html')).join('\n'));
+  const incomplete = f.publish(); rejected(incomplete);
+  assert.match(incomplete.stderr, /incomplete SHA256SUMS/);
+  writeFileSync(sums, original);
+  writeFileSync(join(f.portable, 'install.html'), '<!doctype html><p>Updated guide</p>');
+  const stale = f.publish(); rejected(stale);
+  assert.match(stale.stderr, /install\.html.*does not match/);
+  assert.equal(existsSync(join(f.root, 'events')), false);
+});
+
 test('publish rejects a missing or inconsistent archive before transport', async t => {
   for (const fault of ['missing-package-json', 'missing-entrypoint', 'wrong-version', 'bad-sha', 'bad-installer', 'duplicate-manifest']) {
     await t.test(fault, t => {
@@ -373,6 +411,7 @@ test('publish keeps a usable committed release across partial uploads and every 
   const f = fixture(t); successful(f.build()); installBoundaries(f);
   const old = installOldRelease(f);
   successful(f.publish());
+  assert.deepEqual(readFileSync(join(f.live, 'install.html')), readFileSync(join(f.kit, 'install.html')));
   assertReleaseUsable(f);
   const events = readFileSync(join(f.root, 'events'), 'utf8').trim().split('\n');
   const operations = events.filter(line => line.startsWith('io:'));
@@ -449,7 +488,7 @@ test('publish retains complete recovery snapshots on every compensation error', 
           assert.equal(retained.length, 1);
           assert.ok(existsSync(join(f.live, '.publish-lock')));
           const backup = join(f.live, retained[0], 'previous');
-          const support = ['install.sh', 'install.ps1', 'support.ps1', 'SHA256SUMS', 'ПРОЧТИ-МЕНЯ.txt'];
+          const support = ['install.sh', 'install.ps1', 'install.html', 'support.ps1', 'SHA256SUMS', 'ПРОЧТИ-МЕНЯ.txt'];
           assert.deepEqual(snapshot(backup), Object.fromEntries(Object.entries(prior).filter(([name]) => support.includes(name))));
           if (state !== 'fresh') {
             assert.equal(sha(readFileSync(join(f.live, 'verme-gate-1.2.2.tar.gz'))), prior['verme-gate-1.2.2.tar.gz']);

@@ -10,6 +10,7 @@ param(
     [Alias("Home")][string]$DshHome = "isolated",
     [string]$Profile = "web",
     [string]$Base = $(if ($env:VERME_GATE_BASE) { $env:VERME_GATE_BASE } else { "https://ai-labs.verme.ru/dsh-verme-gate/dsh" }),
+    [string]$MirrorBase = $env:VERME_GATE_MIRROR_BASE,
     [switch]$DryRun, [switch]$Offline, [switch]$Repair, [switch]$Update,
     [switch]$Uninstall, [switch]$Purge, [switch]$Yes, [switch]$Check
 )
@@ -89,18 +90,93 @@ function Assert-PlainTree([string]$Path) {
         foreach ($it in Get-ChildItem -LiteralPath $Path -Force) { Assert-PlainTree $it.FullName }
     }
 }
+function Get-SystemFullControlSids {
+    # The installer root must stay private to the user, but Windows services (Defender, the
+    # indexer) and administrators need built-in access: an owner-only DACL made libuv's
+    # rename of the pnpm staging directory fail with EPERM on a colleague's machine
+    # (2026-11-17). Everyone/Users stay out.
+    return @(
+        (New-Object Security.Principal.SecurityIdentifier('S-1-5-18')),
+        (New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544'))
+    )
+}
+function New-PrivateAcl {
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $sids = @([Security.Principal.WindowsIdentity]::GetCurrent().User) + (Get-SystemFullControlSids)
+    foreach ($sid in $sids) {
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+        $acl.AddAccessRule($rule)
+    }
+    return $acl
+}
+function Save-DirectoryAcl([string]$Path, $Acl) {
+    if ($PSVersionTable.PSVersion.Major -le 5) { [IO.Directory]::SetAccessControl($Path, $Acl) }
+    else { [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($Path), $Acl) }
+}
+function Read-DirectoryAcl([string]$Path) {
+    # DACL only: reading every section would need SeSecurityPrivilege for the SACL and would let
+    # Set-Acl write owner/audit back. AddAccessRule plus this persistence touches Access only.
+    return [Security.AccessControl.DirectorySecurity]::new($Path, [Security.AccessControl.AccessControlSections]::Access)
+}
+function Test-AclGrantsFullControl($Acl, $Sid) {
+    foreach ($rule in $Acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -ne 'Allow') { continue }
+        if ($rule.IdentityReference.Value -ne $Sid.Value) { continue }
+        if (($rule.FileSystemRights -band [Security.AccessControl.FileSystemRights]::FullControl) -ne [Security.AccessControl.FileSystemRights]::FullControl) { continue }
+        if (($rule.InheritanceFlags -band [Security.AccessControl.InheritanceFlags]::ContainerInherit) -eq 0) { continue }
+        if (($rule.InheritanceFlags -band [Security.AccessControl.InheritanceFlags]::ObjectInherit) -eq 0) { continue }
+        if ($rule.PropagationFlags -ne [Security.AccessControl.PropagationFlags]::None) { continue }
+        return $true
+    }
+    return $false
+}
+function Add-FullControlGrants([string]$Path, $Sids) {
+    # Additive only: keeps existing explicit entries and the protection flag, so a repair never
+    # widens access to Users/Everyone and never resurrects inheritance from %LOCALAPPDATA%.
+    # A failure aborts the install: continuing would reproduce the very EPERM this repairs.
+    $acl = Read-DirectoryAcl $Path
+    $protected = $acl.AreAccessRulesProtected
+    $changed = $false
+    foreach ($sid in $Sids) {
+        if (Test-AclGrantsFullControl $acl $sid) { continue }
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+        $acl.AddAccessRule($rule); $changed = $true
+    }
+    if (-not $changed) { return $false }
+    Save-DirectoryAcl $Path $acl
+    $after = Read-DirectoryAcl $Path
+    foreach ($sid in $Sids) {
+        if (-not (Test-AclGrantsFullControl $after $sid)) { throw ('ACL repair did not take effect: ' + $Path) }
+    }
+    if ($after.AreAccessRulesProtected -ne $protected) { throw ('ACL repair changed inheritance on ' + $Path) }
+    return $true
+}
+function Repair-LegacyAcl([string]$Root) {
+    # Roots created by installers before 0.5.7 carry an owner-only DACL. Adding the built-in
+    # entries to the root propagates to the children that inherit from it; run/transaction
+    # directories are created with inheritance switched off, so they are repaired one by one.
+    if (-not (Test-Windows)) { return }
+    $targets = @($Root)
+    $tmp = Join-Path $Root 'tmp'
+    if (Test-Path -LiteralPath $tmp) { foreach ($it in Get-ChildItem -LiteralPath $tmp -Directory -Force -Filter 'run-*') { $targets += $it.FullName } }
+    foreach ($it in Get-ChildItem -LiteralPath $Root -Directory -Force -Filter 'transaction-*') { $targets += $it.FullName }
+    foreach ($path in $targets) {
+        if (-not (Test-Path -LiteralPath $path -PathType Container)) { continue }
+        if (Add-FullControlGrants $path (Get-SystemFullControlSids)) { Note ('repaired installer ACL: ' + $path) }
+    }
+}
 function New-PrivateDirectory([string]$Path) {
     Assert-NoReparse $Path
     if (Test-Windows) {
-        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-        $acl = New-Object Security.AccessControl.DirectorySecurity
-        $acl.SetAccessRuleProtection($true, $false)
-        $rule = New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
-        $acl.AddAccessRule($rule)
+        $acl = New-PrivateAcl
         if (-not (Test-Path -LiteralPath $Path)) {
             if ($PSVersionTable.PSVersion.Major -le 5) { [IO.Directory]::CreateDirectory($Path, $acl) | Out-Null }
-            else { New-Item -ItemType Directory -Path $Path | Out-Null; Set-Acl -LiteralPath $Path -AclObject $acl }
-        } else { Set-Acl -LiteralPath $Path -AclObject $acl }
+            else { [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path), $acl) }
+        } else {
+            # Never replace an existing DACL: grant what is missing so custom entries survive.
+            [void](Add-FullControlGrants $Path (@([Security.Principal.WindowsIdentity]::GetCurrent().User) + (Get-SystemFullControlSids)))
+        }
     } else {
         New-Item -ItemType Directory -Path $Path -Force | Out-Null
         & chmod 700 -- $Path
@@ -170,8 +246,8 @@ function Read-Manifest([string]$Path) {
     if ($m['pnpm.package'] -cne 'pnpm' -or $m['dsh.package'] -cne '@deepseek-ai/dsh') { throw 'unexpected runtime package' }
     if ($m['node.win-x64.kind'] -cne 'zip') { throw 'unexpected node archive kind' }
     foreach ($key in @('node.win-x64.url','node.win-x64.mirror')) {
-        if (-not $m[$key]) { continue }; $uri = $null
-        if (-not [Uri]::TryCreate($m[$key], [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -notin @('https','http') -or $uri.UserInfo) { throw "invalid URL: $key" }
+        if (-not $m[$key]) { continue }
+        try { $uri = Resolve-DownloadUri $m[$key] } catch { throw "invalid URL: $key ($($_.Exception.Message))" }
         if ([IO.Path]::GetFileName($uri.AbsolutePath) -cne ('node-v' + $m['node.version'] + '-win-x64.zip')) { throw 'invalid node archive basename/version' }
     }
     return $m
@@ -183,45 +259,159 @@ function Assert-Sha($file, $want, $what) {
     if ((Get-Sha256 $file) -ne $want.ToLowerInvariant()) { throw "$what : SHA256 mismatch" }
     Note "$what : SHA256 verified"
 }
-function Get-Remote($urls, $out, [switch]$Optional) {
-    if ($Offline) { throw "offline: missing local cache for $(Split-Path $out -Leaf)" }
-    Assert-NoReparse $out
-    $part = $out + '.part.' + [Guid]::NewGuid().ToString('N'); $sysProxy = [Net.WebRequest]::DefaultWebProxy
-    $deadline = [DateTime]::UtcNow.AddSeconds(120)
-    try {
-        foreach ($useProxy in @($false, $true)) {
-            if ($useProxy) { [Net.WebRequest]::DefaultWebProxy = $sysProxy } else { [Net.WebRequest]::DefaultWebProxy = New-Object Net.WebProxy }
-            foreach ($u in @($urls)) {
-                if (-not $u) { continue }
-                if ([DateTime]::UtcNow -ge $deadline) { throw 'download deadline exceeded' }
-                try {
-                    Note ("download: " + (Split-Path $out -Leaf))
-                    Invoke-WebRequest -Uri $u -OutFile $part -UseBasicParsing -TimeoutSec 25 | Out-Null
-                    if ((Get-Item -LiteralPath $part).Length -eq 0) { throw 'empty download' }
-                    Move-Item -LiteralPath $part -Destination $out -Force; return
-                } catch { if (Test-Path -LiteralPath $part) { [IO.File]::Delete($part) } }
-            }
-        }
-        throw "download failed: $(Split-Path $out -Leaf)"
-    } finally {
-        [Net.WebRequest]::DefaultWebProxy = $sysProxy
-        if (Test-Path -LiteralPath $part) { [IO.File]::Delete($part) }
+function Resolve-DownloadUri([string]$Value) {
+    $uri = $null
+    if (-not [Uri]::TryCreate($Value, [UriKind]::Absolute, [ref]$uri) -or $uri.UserInfo -or $uri.Fragment -or $uri.Query -or ($uri.Scheme -ne 'https' -and ($uri.Scheme -ne 'http' -or -not $uri.IsLoopback))) {
+        throw 'invalid download URL: use HTTPS without credentials, query or fragment (HTTP is allowed only on loopback)'
+    }
+    return $uri
+}
+function Wait-DownloadTask($Task, $Clock, [int]$DeadlineMs, [int]$IdleMs, [string]$Stage) {
+    $left = $DeadlineMs - $Clock.ElapsedMilliseconds
+    if ($left -le 0) { throw "download deadline exceeded ($Stage)" }
+    if (-not $Task.Wait([int][Math]::Min($left, $IdleMs))) {
+        if ($Clock.ElapsedMilliseconds -ge $DeadlineMs) { throw "download deadline exceeded ($Stage)" }
+        throw "download idle timeout ($Stage)"
     }
 }
-function Get-File($url, $out, $mirror) { $cands = @(); if ($mirror) { $cands += $mirror }; $cands += $url; Get-Remote $cands $out }
+function Receive-Download($Uri, [string]$Part, [bool]$UseProxy, [string]$Label, [int]$DeadlineMs = 120000, [int]$IdleMs = 20000, [long]$MaxBytes = 134217728) {
+    Add-Type -AssemblyName System.Net.Http
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $handler = New-Object Net.Http.HttpClientHandler
+    $handler.UseProxy = $UseProxy
+    $handler.AllowAutoRedirect = $false
+    $client = [Net.Http.HttpClient]::new($handler)
+    $client.Timeout = [Threading.Timeout]::InfiniteTimeSpan
+    $cancel = New-Object Threading.CancellationTokenSource
+    $response = $null; $body = $null; $file = $null
+    try {
+        $request = $client.GetAsync($Uri, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $cancel.Token)
+        Wait-DownloadTask $request $clock $DeadlineMs $IdleMs 'waiting for HTTP headers'
+        $response = $request.GetAwaiter().GetResult()
+        if ([int]$response.StatusCode -ne 200) { throw "HTTP $([int]$response.StatusCode)" }
+        $length = $response.Content.Headers.ContentLength
+        if ($null -ne $length -and $length -gt $MaxBytes) { throw "download exceeds $MaxBytes bytes" }
+        $stream = $response.Content.ReadAsStreamAsync()
+        Wait-DownloadTask $stream $clock $DeadlineMs $IdleMs 'opening response body'
+        $body = $stream.GetAwaiter().GetResult()
+        $file = [IO.File]::Open($Part, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        $buffer = New-Object byte[] 65536
+        $received = 0L; $nextProgress = 2000
+        while ($true) {
+            $read = $body.ReadAsync($buffer, 0, $buffer.Length, $cancel.Token)
+            Wait-DownloadTask $read $clock $DeadlineMs $IdleMs 'reading response body'
+            $count = $read.GetAwaiter().GetResult()
+            if ($count -eq 0) { break }
+            $received += $count
+            if ($received -gt $MaxBytes) { throw "download exceeds $MaxBytes bytes" }
+            $file.Write($buffer, 0, $count)
+            if ($clock.ElapsedMilliseconds -ge $nextProgress) {
+                Note "$Label : received $received bytes"
+                $nextProgress = $clock.ElapsedMilliseconds + 2000
+            }
+        }
+        if (-not $received) { throw 'empty download' }
+        if ($null -ne $length -and $received -ne $length) { throw "incomplete download: received $received of $length bytes" }
+        Note "$Label : received $received bytes"
+    } finally {
+        if ($file) { $file.Dispose() }
+        $cancel.Cancel()
+        if ($body) { $body.Dispose() }
+        if ($response) { $response.Dispose() }
+        $client.Dispose()
+        $cancel.Dispose()
+    }
+}
+function Get-Remote($urls, [string]$Out, [scriptblock]$Validate, [switch]$AllowUnavailable, [long]$MaxBytes = 134217728) {
+    if ($Offline) { throw "offline: missing local cache for $(Split-Path $Out -Leaf)" }
+    Assert-NoReparse $Out
+    $name = Split-Path $Out -Leaf
+    $failures = @(); $invalid = $false
+    # Сравнение путей регистрозависимое: /mirror и /Mirror — разные адреса, и зеркало нельзя
+    # пропустить только потому, что путь совпал с основным без учёта регистра.
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    for ($i = 0; $i -lt $urls.Count; $i++) {
+        if (-not $urls[$i]) { continue }
+        $source = if ($i -eq 0) { 'primary' } else { 'mirror' }
+        try { $uri = Resolve-DownloadUri $urls[$i] }
+        catch { $failures += "$name [$source] : $($_.Exception.Message)"; Warn $failures[-1]; continue }
+        if (-not $seen.Add($uri.AbsoluteUri)) { continue }
+        foreach ($useProxy in @($false, $true)) {
+            $route = if ($useProxy) { 'system proxy' } else { 'direct' }
+            $label = "$name [$source, $($uri.Authority), $route]"
+            $part = $Out + '.part.' + [Guid]::NewGuid().ToString('N')
+            try {
+                Note "download: $label"
+                try { Receive-Download $uri $part $useProxy $label -MaxBytes $MaxBytes }
+                catch {
+                    $reason = $_.Exception.GetBaseException().Message -replace '[\r\n]+', ' '
+                    $failures += "$label : $reason"; Warn $failures[-1]; continue
+                }
+                try { & $Validate $part }
+                catch {
+                    $invalid = $true
+                    $failures += "$label : $($_.Exception.Message)"; Warn $failures[-1]; break
+                }
+                Publish-VerifiedFile $part $Out
+                return $true
+            } finally { if (Test-Path -LiteralPath $part) { [IO.File]::Delete($part) } }
+        }
+    }
+    if ($AllowUnavailable -and -not $invalid) { return $false }
+    throw "download failed: $name; $($failures -join '; ')"
+}
+function Publish-VerifiedFile([string]$Source, [string]$Destination) {
+    Assert-NoReparse $Source; Assert-NoReparse $Destination
+    try {
+        if (Test-Path -LiteralPath $Destination) { [IO.File]::Replace($Source, $Destination, [NullString]::Value) }
+        else { [IO.File]::Move($Source, $Destination) }
+    } catch { throw "cannot publish verified archive '$Destination' ($(Get-InstallerErrorCode $_.Exception))" }
+}
+function Get-File($url, $out, $mirror, $sha, $what) {
+    $null = Get-Remote @($url, $mirror) $out { param($part) Assert-Sha $part $sha $what }
+}
+function Get-ReleaseMirror($name) {
+    if ($MirrorBase) { return "$($MirrorBase.TrimEnd('/'))/$name" }
+}
+function Find-VerifiedReleaseArchive($cached, $kit, $sha, $what, [switch]$CheckOnly) {
+    $bad = $null
+    foreach ($path in @($cached, $kit)) {
+        Assert-NoReparse $path
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        if ((Test-Path -LiteralPath $path -PathType Leaf) -and (Get-Sha256 $path) -eq $sha) { return $path }
+        $bad = "$what : SHA256 mismatch in '$path'"
+        Warn $bad
+    }
+    if ($bad -and ($Offline -or $CheckOnly)) { throw $bad }
+}
+function Get-ReleaseArchive($what) {
+    $name = $MF["$what.file"]; $sha = $MF["$what.sha256"]
+    $dir = Join-Path $Releases $MF["$what.version"]
+    Assert-NoReparse $dir
+    $target = Join-Path $dir $name
+    $local = Find-VerifiedReleaseArchive $target (Join-Path $KitDir $name) $sha $what
+    if ($local -ne $target) {
+        $fresh = Join-Path $RunDir $name
+        if ($local) { Copy-Item -LiteralPath $local -Destination $fresh; Assert-Sha $fresh $sha $what }
+        else { Get-File "$($Base.TrimEnd('/'))/$name" $fresh (Get-ReleaseMirror $name) $sha $what }
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        Publish-VerifiedFile $fresh $target
+    }
+    Assert-Sha $target $sha $what
+    return $target
+}
 function Get-InstallerManifest {
     $script:ManifestContents = $null
     $local = Join-Path $Root 'manifest.txt'
     if (-not $Offline) {
-        $download = Join-Path $RunDir 'manifest.download'
-        try { Get-Remote @("$Base/manifest.txt") $download -Optional }
-        catch { Warn 'network unavailable; using local manifest fallback'; $download = $null }
-        if ($download) {
-            # Invalid network content is not an unavailable network. Keep the old local pin.
+        $download = Join-Path $RunDir 'manifest.txt'
+        $urls = @("$($Base.TrimEnd('/'))/manifest.txt", (Get-ReleaseMirror 'manifest.txt'))
+        if (Get-Remote $urls $download { param($part) $null = Read-Manifest $part } -AllowUnavailable -MaxBytes 65536) {
             $m = Read-Manifest $download
             $script:ManifestContents = [IO.File]::ReadAllText($download)
             return $m
         }
+        Warn 'network unavailable; using local manifest fallback'
     }
     foreach ($p in @((Join-Path $KitDir 'manifest.txt'), $local)) {
         if (Test-Path -LiteralPath $p -PathType Leaf) { Assert-NoReparse $p; $m = Read-Manifest $p; $script:ManifestContents = [IO.File]::ReadAllText($p); return $m }
@@ -283,14 +473,23 @@ process.on('SIGINT', () => finish(130));
 tick();
 '@
 }
-function Start-OwnedProcess([string]$File, [string[]]$Argv, [string]$Log) {
+function Get-InstallerErrorCode([Exception]$Exception) {
+    $cause = $Exception.GetBaseException()
+    if ((Test-Windows) -and $cause -is [ComponentModel.Win32Exception]) { return "Windows code $($cause.NativeErrorCode)" }
+    return ('HResult 0x{0:X8}' -f $cause.HResult)
+}
+function Start-OwnedProcess([string]$File, [string[]]$Argv, [string]$Log, [string]$NpmStage) {
     if (-not $Log) { $Log = Join-Path $TmpDir ('command-' + [Guid]::NewGuid().ToString('N') + '.log') }
     Assert-NoReparse $Log; Assert-NoReparse "$Log.err"
     $gate = $Log + '.start.' + [Guid]::NewGuid().ToString('N')
     $supervisor = Get-ProcessSupervisorScript
     $guardedArgv = @('-e', $supervisor, '--', [string]$PID, $gate, $File) + $Argv
     $line = (@($guardedArgv | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' ')
-    $p = Start-Process -FilePath $File -ArgumentList $line -NoNewWindow -PassThru -RedirectStandardOutput $Log -RedirectStandardError "$Log.err"
+    try { $p = Start-Process -FilePath $File -ArgumentList $line -NoNewWindow -PassThru -RedirectStandardOutput $Log -RedirectStandardError "$Log.err" -ErrorAction Stop }
+    catch {
+        if ($NpmStage) { throw "${NpmStage}: launch failed ($(Get-InstallerErrorCode $_.Exception)); stdout: $Log; stderr: $Log.err" }
+        throw
+    }
     $handle = $p.Handle
     $p | Add-Member -NotePropertyName InstallerStopFile -NotePropertyValue ($gate + '.stop')
     if (-not $script:OwnedProcesses) { $script:OwnedProcesses = @() }
@@ -300,12 +499,19 @@ function Start-OwnedProcess([string]$File, [string[]]$Argv, [string]$Log) {
             $started = $p.StartTime
             if ($started) {
                 $script:Transaction.Children += @{ Id = $p.Id; Started = $started.ToUniversalTime().Ticks; StopFile = ($gate + '.stop') }
-                Save-Transaction
+                try { Save-Transaction }
+                catch {
+                    if ($NpmStage) { throw "cannot save transaction journal '$JournalPath' ($(Get-InstallerErrorCode $_.Exception)); npm was not started; stdout: $Log; stderr: $Log.err" }
+                    throw
+                }
             } elseif (-not $p.HasExited) { throw 'cannot identify running child safely' }
         }
         Write-AtomicText $gate 'registered'
         return $p
-    } catch { Stop-OwnedProcess $p; throw }
+    } catch {
+        try { Stop-OwnedProcess $p } catch { Warn "process cleanup failed for PID $($p.Id): $($_.Exception.Message)" }
+        throw
+    }
 }
 function Stop-OwnedProcess($p) {
     if (-not $p) { return }; $p.Refresh()
@@ -324,28 +530,42 @@ function Stop-OwnedProcess($p) {
 }
 function Stop-AllOwnedProcesses { foreach ($p in @($script:OwnedProcesses)) { Stop-OwnedProcess $p }; $script:OwnedProcesses = @() }
 function Wait-OwnedProcess($p, [string]$Stage, [string]$Log, [int]$TimeoutSec = 900) {
-    $start = [DateTime]::UtcNow; $next = $start.AddSeconds(10)
+    $clock = [Diagnostics.Stopwatch]::StartNew(); $next = 10
     try {
         while (-not $p.WaitForExit(100)) {
-            $now = [DateTime]::UtcNow
-            if (($now - $start).TotalSeconds -ge $TimeoutSec) { throw "command timeout: $Stage; log: $Log" }
-            if ($now -ge $next) { Note ("{0:HH:mm:ss} {1}: {2:N0}s; log: {3}" -f $now, $Stage, ($now - $start).TotalSeconds, $Log); $next = $now.AddSeconds(10) }
+            $elapsed = $clock.Elapsed.TotalSeconds
+            if ($elapsed -ge $TimeoutSec) { throw "command timeout: $Stage after $TimeoutSec seconds; stdout: $Log; stderr: $Log.err" }
+            if ($elapsed -ge $next) { Note ("{0:HH:mm:ss} {1}: {2:N0}s; log: {3}" -f [DateTime]::UtcNow, $Stage, $elapsed, $Log); $next = $elapsed + 10 }
         }
-        if ($null -eq $p.ExitCode) { throw "unknown child exit status: $Stage; log: $Log" }; return $p.ExitCode
-    } finally { Stop-OwnedProcess $p }
+        if ($null -eq $p.ExitCode) { throw "unknown child exit status: $Stage; log: $Log" }
+    } catch {
+        try { Stop-OwnedProcess $p } catch { Warn "process cleanup failed for PID $($p.Id): $($_.Exception.Message)" }
+        throw
+    }
+    Stop-OwnedProcess $p
+    return $p.ExitCode
 }
 function Invoke-NpmOnce($nodeDir, $prefix, $spec, $log) {
     $node = Join-Path $nodeDir 'node.exe'; $cli = Join-Path $nodeDir 'node_modules/npm/bin/npm-cli.js'
-    # No cmd.exe fallback: that would re-interpret paths and arguments as shell syntax.
-    if (-not (Test-Path -LiteralPath $cli)) { throw 'node distribution is missing npm-cli.js' }
+    $stage = "npm $spec"
+    $log = Join-Path (Split-Path $log -Parent) ([IO.Path]::GetFileNameWithoutExtension($log) + '-' + [Guid]::NewGuid().ToString('N') + '.log')
+    try {
+        # Reserve both paths without overwriting earlier attempts, even on a launch failure.
+        Assert-NoReparse $log
+        foreach ($stream in @($log, "$log.err")) { [IO.File]::Open($stream, [IO.FileMode]::CreateNew).Dispose() }
+        # No cmd.exe fallback: that would re-interpret paths and arguments as shell syntax.
+        if (-not (Test-Path -LiteralPath $cli -PathType Leaf)) { throw (New-Object IO.FileNotFoundException('node distribution is missing npm-cli.js')) }
+    } catch { throw "${stage}: launch preparation failed ($(Get-InstallerErrorCode $_.Exception)); stdout: $log; stderr: $log.err" }
+    Note "${stage}: stdout: $log; stderr: $log.err"
     $argv = @($cli, 'install', '--prefix', $prefix, $spec, '--no-audit', '--no-fund', '--no-update-notifier', '--loglevel=http')
     if ($Offline) { $argv += @('--offline','--ignore-scripts') }
     $oldPath = $env:PATH
     try {
         $env:PATH = $nodeDir + [IO.Path]::PathSeparator + $oldPath
-        $p = Start-OwnedProcess $node $argv $log
-        $rc = Wait-OwnedProcess $p "npm $spec" $log
+        $p = Start-OwnedProcess $node $argv $log $stage
+        $rc = Wait-OwnedProcess $p $stage $log
     } finally { $env:PATH = $oldPath }
+    if ($rc -ne 0) { Warn "${stage}: exit code $rc; stdout: $log; stderr: $log.err" }
     return @{ Ok = ($rc -eq 0); ExitCode = $rc }
 }
 function Invoke-Npm($prefix, $spec, $log) {
@@ -425,7 +645,13 @@ function Ensure-Node {
         return
     }
     $zip = Join-Path $Cache ("node-v$want-win-x64.zip")
-    if (-not (Test-Path -LiteralPath $zip)) { Get-File $MF['node.win-x64.url'] $zip $MF['node.win-x64.mirror'] }; Assert-Sha $zip $MF['node.win-x64.sha256'] 'node'
+    Assert-NoReparse $zip
+    if (-not (Test-Path -LiteralPath $zip -PathType Leaf) -or (Get-Sha256 $zip) -ne $MF['node.win-x64.sha256']) {
+        if ($Offline) { Assert-Sha $zip $MF['node.win-x64.sha256'] 'node' }
+        if (Test-Path -LiteralPath $zip) { Warn 'cached Node ZIP failed SHA256; downloading a verified replacement' }
+        Get-File $MF['node.win-x64.url'] $zip $MF['node.win-x64.mirror'] $MF['node.win-x64.sha256'] 'node'
+    }
+    Assert-Sha $zip $MF['node.win-x64.sha256'] 'node'
     $raw = Join-Path $RunDir 'node-raw'; Expand-Archive -LiteralPath $zip -DestinationPath $raw; Assert-PlainTree $raw
     $inners = @(Get-ChildItem -LiteralPath $raw -Directory); if ($inners.Count -ne 1) { throw 'unexpected node archive layout' }; $stage = $inners[0].FullName
     Assert-RuntimeVersion (Join-Path $stage 'node.exe') @('--version') $want (Join-Path $Logs 'node-version.log')
@@ -854,18 +1080,17 @@ try {
         if ((Test-Path -LiteralPath $JournalPath) -or (Test-Path -LiteralPath $ProfileMarker)) { throw 'uncertain transaction requires recovery without DryRun/Check' }
         if (-not $Uninstall) {
             $MF = Get-InstallerManifest
-            $candidate = Join-Path $Releases ($MF['plugin.version'] + '/' + $MF['plugin.file'])
-            if (-not (Test-Path -LiteralPath $candidate)) { $candidate = Join-Path $KitDir $MF['plugin.file'] }
-            if (Test-Path -LiteralPath $candidate) { Assert-Sha $candidate $MF['plugin.sha256'] 'plugin' }
-            elseif ($Offline) { throw 'offline: plugin archive is not cached' }
-            $updaterCandidate = Join-Path $Releases ($MF['updater.version'] + '/' + $MF['updater.file'])
-            if (-not (Test-Path -LiteralPath $updaterCandidate)) { $updaterCandidate = Join-Path $KitDir $MF['updater.file'] }
-            if (Test-Path -LiteralPath $updaterCandidate) { Assert-Sha $updaterCandidate $MF['updater.sha256'] 'updater' }
-            elseif ($Offline) { throw 'offline: updater archive is not cached' }
+            foreach ($what in @('plugin','updater')) {
+                $name = $MF["$what.file"]
+                $cached = Join-Path $Releases ($MF["$what.version"] + '/' + $name)
+                $candidate = Find-VerifiedReleaseArchive $cached (Join-Path $KitDir $name) $MF["$what.sha256"] $what -CheckOnly
+                if (-not $candidate -and $Offline) { throw "offline: $what archive is not cached" }
+            }
             Note ("поставил бы плагин " + $MF['plugin.version'] + " и апдейтер " + $MF['updater.version'] + " в дом " + $HomeDir + ", профиль " + $Profile)
         }
         Say 'dry-run/check: manifest and paths validated; installation unchanged'
     } else {
+        Repair-LegacyAcl $Root
         New-Item -ItemType Directory -Path (Split-Path $ProfileDir -Parent) -Force | Out-Null
         $ProfileLock = Enter-InstallerLock (Join-Path (Split-Path $ProfileDir -Parent) ('.verme-gate-' + $Profile + '.lock'))
         Recover-Transaction
@@ -888,31 +1113,9 @@ try {
                 $match = Select-String -LiteralPath $mods -Pattern 'packageManager": "pnpm@([^"]+)"' | Select-Object -First 1
                 if ($match -and ($match.Matches[0].Groups[1].Value.Split('.')[0] -ne $MF['pnpm.version'].Split('.')[0])) { throw 'profile pnpm major version differs; use an isolated home' }
             }
-            $PluginVer = $MF['plugin.version']; $rel = Join-Path $Releases $PluginVer
-            New-Item -ItemType Directory -Path $rel -Force | Out-Null
-            $Tarball = Join-Path $rel $MF['plugin.file']
-            if (-not (Test-Path -LiteralPath $Tarball) -or (Get-Sha256 $Tarball) -ne $MF['plugin.sha256']) {
-                $fresh = Join-Path $RunDir $MF['plugin.file']; $kitArchive = Join-Path $KitDir $MF['plugin.file']
-                if (Test-Path -LiteralPath $kitArchive) { Copy-Item -LiteralPath $kitArchive -Destination $fresh }
-                else { Get-File "$Base/$($MF['plugin.file'])" $fresh }
-                Assert-Sha $fresh $MF['plugin.sha256'] 'plugin'
-                Move-Item -LiteralPath $fresh -Destination $Tarball -Force
-            }
-            Assert-Sha $Tarball $MF['plugin.sha256'] 'plugin'
-            # verme-updater — второй bundle комплекта: кэшируется в releases по версии и
-            # проверяется по SHA так же, как gate; fallback — кит и BASE.
-            $UpdaterVer = $MF['updater.version']; $updaterRel = Join-Path $Releases $UpdaterVer
-            $UpdaterTarball = Join-Path $updaterRel $MF['updater.file']
-            Note ("апдейтер в манифесте: " + $UpdaterVer + "; архив: " + $MF['updater.file'])
-            if (-not (Test-Path -LiteralPath $UpdaterTarball) -or (Get-Sha256 $UpdaterTarball) -ne $MF['updater.sha256'].ToLowerInvariant()) {
-                New-Item -ItemType Directory -Path $updaterRel -Force | Out-Null
-                $freshUpdater = Join-Path $RunDir $MF['updater.file']; $kitUpdater = Join-Path $KitDir $MF['updater.file']
-                if (Test-Path -LiteralPath $kitUpdater) { Copy-Item -LiteralPath $kitUpdater -Destination $freshUpdater }
-                else { Get-File "$Base/$($MF['updater.file'])" $freshUpdater }
-                Assert-Sha $freshUpdater $MF['updater.sha256'] 'updater'
-                Move-Item -LiteralPath $freshUpdater -Destination $UpdaterTarball -Force
-            }
-            Assert-Sha $UpdaterTarball $MF['updater.sha256'] 'updater'
+            $PluginVer = $MF['plugin.version']; $UpdaterVer = $MF['updater.version']
+            $Tarball = Get-ReleaseArchive 'plugin'
+            $UpdaterTarball = Get-ReleaseArchive 'updater'
             Begin-Transaction
             Ensure-Node; Ensure-Pnpm; Ensure-Dsh
             Invoke-ProfileChange

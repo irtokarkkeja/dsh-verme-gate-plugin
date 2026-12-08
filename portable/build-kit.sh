@@ -129,11 +129,16 @@ pack_plugin() {
 # GNU tar is required for reproducible owner/order/mtime. On macOS use gtar.
 TAR=tar
 if [ "$(uname -s)" = Darwin ] && command -v gtar >/dev/null 2>&1; then TAR=gtar; fi
+[ -f "$PLUGIN_DIR/portable/install.html" ] && [ ! -L "$PLUGIN_DIR/portable/install.html" ] \
+    && [ -s "$PLUGIN_DIR/portable/install.html" ] || fail "missing, empty or linked portable/install.html"
 mkdir -p "$WORK/gate" "$WORK/updater"
 pack_plugin "$PLUGIN_DIR" verme-gate "$VERSION" "$WORK/gate" "$CANDIDATE/$ARCHIVE"
 pack_plugin "$UPDATER_DIR" verme-updater "$UPDATER_VERSION" "$WORK/updater" "$CANDIDATE/$UPDATER_ARCHIVE"
 cp "$PLUGIN_DIR/portable/install.sh" "$CANDIDATE/install.sh"
 cp "$PLUGIN_DIR/portable/install.ps1" "$CANDIDATE/install.ps1"
+cp "$PLUGIN_DIR/portable/install.html" "$CANDIDATE/install.html"
+# Диагностический архив для поддержки едет рядом с установщиком: скрипт ищет kit по $PSScriptRoot.
+cp "$PLUGIN_DIR/portable/support.ps1" "$CANDIDATE/support.ps1"
 if [ -f "$PLUGIN_DIR/portable/ПРОЧТИ-МЕНЯ.txt" ]; then
     cp "$PLUGIN_DIR/portable/ПРОЧТИ-МЕНЯ.txt" "$CANDIDATE/ПРОЧТИ-МЕНЯ.txt"
 fi
@@ -187,7 +192,7 @@ if not body.startswith(b'\xef\xbb\xbf'):
     ps.write_bytes(b'\xef\xbb\xbf' + body)
 if not (kit / 'install.sh').read_bytes().startswith(b'#!/'):
     sys.exit('build-kit: invalid shell installer')
-names = [archive, updater_archive, 'install.sh', 'install.ps1', 'manifest.txt']
+names = [archive, updater_archive, 'install.sh', 'install.ps1', 'install.html', 'support.ps1', 'manifest.txt']
 if (kit / 'ПРОЧТИ-МЕНЯ.txt').is_file():
     names.append('ПРОЧТИ-МЕНЯ.txt')
 (kit / 'SHA256SUMS').write_text(''.join(hashlib.sha256((kit / name).read_bytes()).hexdigest() + '  ' + name + '\n' for name in names), encoding='utf-8')

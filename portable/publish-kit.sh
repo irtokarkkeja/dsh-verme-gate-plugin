@@ -38,6 +38,14 @@ trap 'printf "publish-kit: failed at line %s (exit %s)\n" "$LINENO" "$?" >&2' ER
 # A private snapshot prevents a concurrent build from changing validated bytes.
 cp -R "$KIT" "$LOCAL/kit"
 KIT="$LOCAL/kit"
+# Freshness gate: --no-build must never ship a kit that is stale relative to the sources in portable/.
+cmp -s "$KIT/install.sh" "$HERE/install.sh" || fail "dist/kit/install.sh does not match portable/install.sh; rebuild the kit"
+cmp -s <(tail -c +4 "$KIT/install.ps1") "$HERE/install.ps1" || fail "dist/kit/install.ps1 does not match portable/install.ps1; rebuild the kit"
+cmp -s "$KIT/install.html" "$HERE/install.html" || fail "dist/kit/install.html does not match portable/install.html; rebuild the kit"
+cmp -s "$KIT/support.ps1" "$HERE/support.ps1" || fail "dist/kit/support.ps1 does not match portable/support.ps1; rebuild the kit"
+KIT_VERSION="$(sed -n 's/^plugin.version=//p' "$KIT/manifest.txt")"
+PKG_VERSION="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$HERE/../package.json" | head -1)"
+[ -n "$KIT_VERSION" ] && [ "$KIT_VERSION" = "$PKG_VERSION" ] || fail "kit plugin.version ($KIT_VERSION) does not match package.json ($PKG_VERSION); rebuild the kit"
 
 # Validate actual bytes, not merely filenames or a successful build exit status.
 python3 - "$KIT" > "$LOCAL/release" <<'PY'
@@ -74,7 +82,7 @@ for platform in ('linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64', 'win-
     prefix = 'node.' + platform
     require(re.fullmatch(r'[a-fA-F0-9]{64}', fields.get(prefix + '.sha256', '')), 'invalid runtime SHA256: ' + prefix)
     require(fields.get(prefix + '.url', '').startswith('https://') and fields.get(prefix + '.kind') in ('tar.xz', 'zip'), 'invalid runtime URL/kind: ' + prefix)
-public = {archive, updater_archive, 'install.sh', 'install.ps1', 'manifest.txt'}
+public = {archive, updater_archive, 'install.sh', 'install.ps1', 'install.html', 'support.ps1', 'manifest.txt'}
 if (kit / 'ПРОЧТИ-МЕНЯ.txt').exists():
     public.add('ПРОЧТИ-МЕНЯ.txt')
 allowed = public | {'manifest.json', 'SHA256SUMS'}
@@ -134,7 +142,7 @@ print(updater_expected.lower())
 print(digest(kit / 'SHA256SUMS'))
 PY
 { read -r ARCHIVE; read -r ARCHIVE_SHA; read -r UPDATER_ARCHIVE; read -r UPDATER_SHA; read -r SUMS_SHA; } < "$LOCAL/release"
-FILES=("$ARCHIVE" "$UPDATER_ARCHIVE" install.sh install.ps1 SHA256SUMS)
+FILES=("$ARCHIVE" "$UPDATER_ARCHIVE" install.sh install.ps1 install.html support.ps1 SHA256SUMS)
 README=0
 if [ -f "$KIT/ПРОЧТИ-МЕНЯ.txt" ]; then FILES+=(ПРОЧТИ-МЕНЯ.txt); README=1; fi
 FILES+=(manifest.txt)
@@ -154,7 +162,7 @@ lock="$destination/.publish-lock"
 mkdir "$lock" 2>/dev/null || { echo 'publish-kit: publication active (or stale lock)' >&2; exit 1; }
 prepared=''
 mutating=0
-support='install.sh install.ps1 SHA256SUMS ПРОЧТИ-МЕНЯ.txt'
+support='install.sh install.ps1 install.html support.ps1 SHA256SUMS ПРОЧТИ-МЕНЯ.txt'
 stage='prepare'
 cleanup_remote() {
     status=$?
@@ -193,7 +201,7 @@ prepared=$(mktemp -d "$destination/.publish.XXXXXXXX")
 # Bind the checksum file to the locally validated snapshot, then verify every byte.
 stage=verify-upload
 ( cd "$source"; printf '%s  SHA256SUMS\n' "$sums_sha" | sha256sum -c -; sha256sum -c SHA256SUMS )
-for name in "$archive" "$updater_archive" install.sh install.ps1 SHA256SUMS manifest.txt; do
+for name in "$archive" "$updater_archive" install.sh install.ps1 install.html support.ps1 SHA256SUMS manifest.txt; do
     cp -- "$source/$name" "$prepared/$name"
 done
 if [ "$readme" = 1 ]; then cp -- "$source/ПРОЧТИ-МЕНЯ.txt" "$prepared/ПРОЧТИ-МЕНЯ.txt"; fi
@@ -235,7 +243,7 @@ ln -- "$prepared/manifest.txt" "$prepared/commit-manifest"
 # stale lock for manual recovery in that case; ordinary errors restore here.
 mutating=1
 stage=support-install
-for name in install.sh install.ps1 SHA256SUMS; do
+for name in install.sh install.ps1 install.html support.ps1 SHA256SUMS; do
     mv -fT -- "$prepared/$name" "$destination/$name"
 done
 if [ "$readme" = 1 ]; then
