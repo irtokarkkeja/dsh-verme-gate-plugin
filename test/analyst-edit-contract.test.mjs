@@ -59,7 +59,7 @@ test("bundled workflow binds every patch family to the selected raw revision", a
   assert.match(skill, /snapshot\.revision/)
   assert.match(skill, /expected_revision/)
   assert.match(skill, /блочн[^\n]*табличн|табличн[^\n]*блочн/i)
-  assert.match(skill, /последовательн/i)
+  assert.match(skill, /по порядку/i)
   assert.match(skill, /кажд[^\n]*перечит|перечит[^\n]*кажд/i)
   assert.doesNotMatch(skill, /evateam_get_document\(code[,)]/)
 })
@@ -70,7 +70,10 @@ test("bundled workflow distinguishes local confirmation from uncertain applicati
     assert.ok(skill.includes(term), "Missing commit limit: " + term)
   }
   assert.match(skill, /unknown[^\n]*мог[^\n]*примен/i)
-  assert.match(skill, /байт[^\n]*опубликован|опубликован[^\n]*байт/i)
+  // Контракт 0.5.14: confirmed всегда оставляет опубликованный текст неизменным, а совпадение байтов
+  // с ожидаемыми описывает только storage=exact (normalized — пересериализация сохранённого HTML).
+  assert.match(skill, /подтверждает запись,?[^\n]*опубликованная версия не изменилась/i)
+  assert.match(skill, /storage=exact[^\n]*перечитал ожидаемые байты/i)
   assert.match(skill, /не повторяй[^\n]*вслепую/i)
 })
 
