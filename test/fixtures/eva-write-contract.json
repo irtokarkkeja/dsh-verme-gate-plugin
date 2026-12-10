@@ -1,0 +1,187 @@
+{
+  "tools": {
+    "write": [
+      "evateam_create_document",
+      "evateam_patch_document",
+      "evateam_publish_document",
+      "evateam_update_document"
+    ],
+    "read": [
+      "evateam_browse_documents",
+      "evateam_check_document",
+      "evateam_count",
+      "evateam_describe_model",
+      "evateam_find_person",
+      "evateam_get_attachments",
+      "evateam_get_comments",
+      "evateam_get_document",
+      "evateam_get_path",
+      "evateam_list_projects",
+      "evateam_list_tags",
+      "evateam_rpc",
+      "evateam_semantic_search"
+    ]
+  },
+  "parameters": {
+    "evateam_create_document": [
+      "approved_by",
+      "comment",
+      "markdown",
+      "name",
+      "parent_code",
+      "project_code",
+      "publish"
+    ],
+    "evateam_get_document": [
+      "code_or_id",
+      "draft",
+      "max_chars",
+      "offset_chars",
+      "row_limit",
+      "row_offset",
+      "table_index",
+      "view",
+      "with_comments"
+    ],
+    "evateam_patch_document": [
+      "adopt_draft",
+      "approved_by",
+      "code_or_id",
+      "comment",
+      "dry_run",
+      "expected_revision",
+      "overwrite_draft",
+      "patches"
+    ],
+    "evateam_publish_document": [
+      "code_or_id",
+      "comment",
+      "expected_revision"
+    ],
+    "evateam_update_document": [
+      "approved_by",
+      "code_or_id",
+      "expected_revision",
+      "markdown",
+      "merges",
+      "overwrite_draft",
+      "publish"
+    ]
+  },
+  "ops": [
+    "append",
+    "append_inline",
+    "delete_block",
+    "insert_after",
+    "insert_before",
+    "replace_block",
+    "replace_section",
+    "table_insert_row"
+  ],
+  "op_fields": [
+    "after_row",
+    "cells",
+    "context_before",
+    "find",
+    "heading",
+    "markdown",
+    "separator",
+    "table_id"
+  ],
+  "identity_check": [
+    "gateway placeholder",
+    "none",
+    "ok",
+    "unresolved",
+    "unverified"
+  ],
+  "conflicts_with_summary": [
+    "несмотренный черновик: база или draft не совпадает с подтверждённым снимком"
+  ],
+  "reject_settle_seconds": 1,
+  "marker_comment": [
+    "failed:",
+    "not_created",
+    "off:",
+    "ok",
+    "unverified:"
+  ],
+  "document_source": [
+    "text",
+    "text_draft"
+  ],
+  "marker_fields": [
+    "base",
+    "doc_base",
+    "doc_draft",
+    "doc_state"
+  ],
+  "mode": [
+    "already_exists",
+    "discard_draft",
+    "draft",
+    "dry_run",
+    "noop",
+    "rejected"
+  ],
+  "commit": {
+    "outcome": [
+      "confirmed",
+      "conflict",
+      "rejected",
+      "unknown"
+    ],
+    "reason": [
+      "preflight_unavailable",
+      "published_or_draft_changed",
+      "stale_revision",
+      "storage_not_confirmed"
+    ],
+    "storage": [
+      "exact",
+      "normalized"
+    ],
+    "scope": [
+      "process_local"
+    ],
+    "fields": [
+      "difference",
+      "external_atomic",
+      "normalization",
+      "outcome",
+      "reason",
+      "response_lost",
+      "revision",
+      "scope",
+      "storage",
+      "stored_revision",
+      "write_attempted",
+      "write_error"
+    ]
+  },
+  "response_fields": [
+    "approval_gates",
+    "cell_details",
+    "commit",
+    "confirmed_draft_revision",
+    "current_draft_revision",
+    "diff",
+    "draft_changed_since",
+    "draft_revision",
+    "draft_status",
+    "identity_check",
+    "marker_comment",
+    "mode",
+    "patch_summary",
+    "published_changed_since",
+    "published_revision",
+    "replaced_draft",
+    "rows",
+    "snapshot",
+    "source",
+    "supported",
+    "table_changes",
+    "url",
+    "warning"
+  ]
+}

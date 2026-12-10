@@ -40,7 +40,8 @@ test("bundled color contract distinguishes foreground from background without cl
 test("bundled workflow does not equate personal token with actor readiness", async () => {
   const skill = await readFile(skillURL, "utf8")
   assert.match(skill, /личный токен[^\n]*не подтверждает личность/i)
-  assert.match(skill, /нет личности[^\n]*остановись/i)
+  // выключенное накопление: одна фраза пользователю и остановка, без цикла
+  assert.match(skill, /накопление выключено[^\n]*остановись/i)
 })
 
 test("registered Analyst persona preserves acceptance criteria and states verification limits", async () => {
@@ -70,7 +71,7 @@ test("bundled workflow distinguishes local confirmation from uncertain applicati
     assert.ok(skill.includes(term), "Missing commit limit: " + term)
   }
   assert.match(skill, /unknown[^\n]*мог[^\n]*примен/i)
-  // Контракт 0.5.14: confirmed всегда оставляет опубликованный текст неизменным, а совпадение байтов
+  // Контракт сервера: confirmed всегда оставляет опубликованный текст неизменным, а совпадение байтов
   // с ожидаемыми описывает только storage=exact (normalized — пересериализация сохранённого HTML).
   assert.match(skill, /подтверждает запись,?[^\n]*опубликованная версия не изменилась/i)
   assert.match(skill, /storage=exact[^\n]*перечитал ожидаемые байты/i)

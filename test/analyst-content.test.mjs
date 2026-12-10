@@ -9,6 +9,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readdir, readFile } from 'node:fs/promises'
+import { contains } from './helpers/eva-skill-text.mjs'
 
 const PROMPT_URL = new URL('../prompts/verme-analyst.md', import.meta.url)
 const SKILLS_URL = new URL('../analyst-skills/', import.meta.url)
@@ -125,8 +126,8 @@ test('скилл eva-docs-write: валидный frontmatter и бюджет с
 test('скилл: та же семантика, что канон, но нативные имена и черновики', async () => {
   const skill = await read(SKILL_URL)
   for (const needle of ['evateam_patch_document', 'evateam_publish_document', 'evateam_create_document',
-    'dry_run', 'overwrite_draft', 'draft=true', 'patches: null', 'PII', 'mcp__verme']) {
-    assert.ok(skill.includes(needle), 'в скилле нет «' + needle + '»')
+    'evateam_update_document', 'dry_run', 'overwrite_draft', 'draft=true', 'patches: null', 'PII', 'mcp__verme']) {
+    assert.ok(contains(skill, needle), 'в скилле нет «' + needle + '»')
   }
   assert.match(skill, /(тот|тому) же `?code`?/i, 'не зафиксировано правило «правим тот же code, а не создаём копию»')
   assert.match(skill, /evateam_check_document/, 'read-only сверка с шаблоном не упомянута')
