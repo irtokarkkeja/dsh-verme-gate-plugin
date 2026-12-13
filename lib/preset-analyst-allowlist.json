@@ -47,6 +47,7 @@
   "evateam_semantic_search"
  ],
  "evateamwrite": [
+  "evateam_copy_document",
   "evateam_create_document",
   "evateam_patch_document",
   "evateam_publish_document",

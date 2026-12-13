@@ -123,6 +123,35 @@ test('скилл eva-docs-write: валидный frontmatter и бюджет с
   assert.ok(count <= 680, 'скилл разросся: ' + count + ' слов (лимит ~650, детали — в references/)')
 })
 
+test('оформление проверяют отдельно от текста и результата публикации', async () => {
+  const ref = await read(new URL('native-tools.md', REFS_URL))
+  assert.ok((await read(SKILL_URL)).includes('structure_diff'))
+  for (const term of ['structure_diff', 'publish.outcome', 'NBSP', '<br>', 'табуляц', 'выделен']) {
+    assert.ok(ref.includes(term), 'нет правила: ' + term)
+  }
+})
+
+test('копия без пересборки, полный исходник ячейки и адресные правки', async () => {
+  const skill = await read(SKILL_URL)
+  const ref = await read(new URL('native-tools.md', REFS_URL))
+  const prompt = await read(PROMPT_URL)
+  for (const doc of [skill, ref, prompt]) {
+    assert.match(doc, /evateam_copy_document/)
+    assert.match(doc, /не (?:собирай|пересобирай|воссоздавай) копию/i)
+  }
+  assert.match(skill, /нет инструмента[^.]*остановись/i)
+  assert.match(ref, /request_id[^.]*не меняй/i)
+  assert.match(ref, /по умолчанию все пары закрыты/i)
+  assert.match(ref, /отказал[^.]*передай причину пользователю/i)
+  assert.match(ref, /Успех копии[^.]*mode=draft.*commit\.outcome=confirmed/)
+  assert.match(ref, /next_offset[^.]*offset_chars/)
+  assert.match(ref, /view="cell"[^.]*table_id[^.]*row_index[^.]*cell_index/)
+  assert.match(ref, /expected_revision[^.]*snapshot\.revision/)
+  for (const op of ['replace_text', 'replace_cell_text', 'set_link', 'copy_block', 'move_block', 'duplicate_row', 'insert_html']) {
+    assert.ok(ref.includes(op), 'нет адресной операции ' + op)
+  }
+})
+
 test('скилл: та же семантика, что канон, но нативные имена и черновики', async () => {
   const skill = await read(SKILL_URL)
   for (const needle of ['evateam_patch_document', 'evateam_publish_document', 'evateam_create_document',

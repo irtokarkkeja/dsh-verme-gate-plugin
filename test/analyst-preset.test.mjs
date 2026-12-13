@@ -102,6 +102,7 @@ test("allowlist аналитика — снимок по факту работы
     assert.equal(snapshot[server], undefined, server + " не должен попасть в allowlist аналитика")
   }
   assert.deepEqual(snapshot.evateamwrite, [
+    "evateam_copy_document",
     "evateam_create_document",
     "evateam_patch_document",
     "evateam_publish_document",
@@ -117,7 +118,7 @@ test("allowlist аналитика — снимок по факту работы
   assert.ok(snapshot.redmine.includes("redmine_search") && snapshot.sql.includes("execute_select"))
   // github в шлюзе — только чтение (пишущих тулзов нет), поэтому сервер разрешён целиком.
   assert.ok(snapshot.github.includes("list_commits") && snapshot.github.includes("pull_request_read"))
-  assert.equal(Object.values(snapshot).flat().length, 82)
+  assert.equal(Object.values(snapshot).flat().length, 83)
 })
 
 // Генератор читает экспорт агента-предка, который живёт в монорепозитории и в npm-пакет не входит.
@@ -144,6 +145,7 @@ test("фильтр пресета пропускает тулзы аналити
   for (const [server, raw] of [
     ["evateam", "evateam_get_document"],
     ["evateamwrite", "evateam_publish_document"],
+    ["evateamwrite", "evateam_copy_document"],
     ["sql", "execute_select"],
     ["codesearch", "search"],
     ["redmine", "redmine_search"],

@@ -21,8 +21,7 @@
  *   - из codesearch оставляем навигацию/поиск, но не переиндексацию (`rebuild`, `update`);
  *   - redmine: update_issue РАЗРЕШЕН (74 вызова — обратная запись в задачи это рутина
  *     аналитика); add_note/create_issue/upload остаются вне (не использовались);
- *   - в evateamwrite добавляем `evateam_update_document`: в экспорте Pipeline его ещё нет,
- *     а в каноне write-инстанса он есть (полная замена текста);
+ *   - в evateamwrite добавляем копирование в черновик и полную замену текста;
  *   - redmine_issue_github_urls и ep_redmine_extension_settings добавлены по той же логике:
  *     read-only, в экспорте Pipeline отсутствуют, в реальной работе используются (6 и 3).
  *
@@ -46,7 +45,7 @@ const EXCLUDED_TOOLS = {
 }
 /** Чем дополняем инвентарь Pipeline (канон write-инстанса и новые тулзы, которых в экспорте нет). */
 const ADDED_TOOLS = {
-  evateamwrite: ["evateam_update_document"],
+  evateamwrite: ["evateam_copy_document", "evateam_update_document"],
   redmine: ["redmine_issue_github_urls", "ep_redmine_extension_settings"],
 }
 

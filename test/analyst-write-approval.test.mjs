@@ -251,8 +251,18 @@ test('слушатель: решения не кешируются — два о
   assert.equal(nextCalls, 2)
 })
 
-test('набор известных операций ограничен четырьмя write-турами', () => {
+test('copy: только черновик, publish не часть контракта', () => {
+  for (const server of [WRITE_SERVER, COMPAT_SERVER]) {
+    for (const name of [raw('evateam_copy_document', server), proxied('evateam_copy_document', server)]) {
+      assert.equal(verdict(name, { source_code_or_id: 'DOC-1', request_id: 'copy-1' }).action, 'pass')
+      assert.equal(verdict(name, { publish: true }).action, 'deny')
+    }
+  }
+})
+
+test('набор известных операций ограничен пятью write-тулзами', () => {
   assert.deepEqual(Object.keys(EVATEAM_WRITE_OPERATIONS).sort(), [
+    'evateam_copy_document',
     'evateam_create_document',
     'evateam_patch_document',
     'evateam_publish_document',

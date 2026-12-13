@@ -1,6 +1,7 @@
 {
   "tools": {
     "write": [
+      "evateam_copy_document",
       "evateam_create_document",
       "evateam_patch_document",
       "evateam_publish_document",
@@ -23,6 +24,15 @@
     ]
   },
   "parameters": {
+    "evateam_copy_document": [
+      "dry_run",
+      "expected_revision",
+      "name",
+      "parent_code",
+      "request_id",
+      "source_code_or_id",
+      "source_version"
+    ],
     "evateam_create_document": [
       "approved_by",
       "comment",
@@ -33,12 +43,19 @@
       "publish"
     ],
     "evateam_get_document": [
+      "block_id",
+      "cell_index",
       "code_or_id",
       "draft",
+      "expected_revision",
+      "limit",
       "max_chars",
+      "offset",
       "offset_chars",
+      "row_index",
       "row_limit",
       "row_offset",
+      "table_id",
       "table_index",
       "view",
       "with_comments"
@@ -71,22 +88,38 @@
   "ops": [
     "append",
     "append_inline",
+    "copy_block",
     "delete_block",
+    "duplicate_row",
     "insert_after",
     "insert_before",
+    "insert_html",
+    "move_block",
     "replace_block",
+    "replace_cell_text",
     "replace_section",
+    "replace_text",
+    "set_link",
     "table_insert_row"
   ],
   "op_fields": [
     "after_row",
+    "anchor_id",
+    "block_id",
+    "cell_index",
     "cells",
     "context_before",
     "find",
     "heading",
+    "href",
+    "html",
     "markdown",
+    "new_href",
+    "position",
+    "row_index",
     "separator",
-    "table_id"
+    "table_id",
+    "text"
   ],
   "identity_check": [
     "gateway placeholder",
@@ -118,11 +151,13 @@
   ],
   "mode": [
     "already_exists",
+    "conflict",
     "discard_draft",
     "draft",
     "dry_run",
     "noop",
-    "rejected"
+    "rejected",
+    "unknown"
   ],
   "commit": {
     "outcome": [
@@ -161,6 +196,7 @@
   },
   "response_fields": [
     "approval_gates",
+    "candidate_revision",
     "cell_details",
     "commit",
     "confirmed_draft_revision",
@@ -169,18 +205,29 @@
     "draft_changed_since",
     "draft_revision",
     "draft_status",
+    "has_more",
+    "html",
     "identity_check",
     "marker_comment",
+    "metadata_truncated",
     "mode",
+    "next_offset",
+    "next_row_offset",
+    "outside_ranges",
     "patch_summary",
     "published_changed_since",
     "published_revision",
+    "raw_html_truncated",
     "replaced_draft",
+    "returned_chars",
     "rows",
     "snapshot",
     "source",
+    "structure_diff",
     "supported",
     "table_changes",
+    "text_truncated",
+    "total_chars",
     "url",
     "warning"
   ]

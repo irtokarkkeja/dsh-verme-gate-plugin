@@ -94,7 +94,7 @@ test('тулзы: каждое имя evateam_* в скилле и справо�
   const named = unique([...toolsOf(skill), ...toolsOf(reference)])
   assert.deepEqual(named.sort(), kinds.tool.slice().sort(), 'набор тулзов в тексте и в контракте разошёлся')
   assert.deepEqual(toolsOf(skill).filter((tool) => !contract.tools.read.includes(tool)).sort(),
-    contract.tools.write.slice().sort(), 'скилл должен называть все четыре write-тулза')
+    contract.tools.write.slice().sort(), 'скилл должен называть все write-тулзы')
 })
 
 test('ops: таблица и все составные имена — из контракта, каждый op контракта назван', () => {
